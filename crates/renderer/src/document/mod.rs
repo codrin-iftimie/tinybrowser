@@ -21,13 +21,13 @@ use crate::messaging::{DocumentId, SharedHandle};
 use crate::protocol::TargetOrigin;
 use crate::protocol::{
     BrowserEvent, BrowserServices, DialOutcome, DialRequest, FrameId, Mount, RendererEvent,
-    ResponseHead, ScriptFailure, TabError, TimerId, Viewport,
+    ResponseBody, ResponseHead, ScriptFailure, StreamId, TabError, TimerId, Viewport,
 };
 
 use self::dials::DialLedger;
 use self::load::{FrameLoads, LoadDelay, LoadDelayGuard};
 use self::modules::{ModuleContinuation, ModuleFetches, ModuleJobId, ModuleRoot};
-use self::state::{CspState, InitialBlank, RefreshState, ResponseStage};
+use self::state::{CspState, DocumentBody, InitialBlank, RefreshState, ResponseStage};
 use crate::body_streams::{BodyEvent, DocumentBodies};
 use crate::js::world::DocumentLifecycle;
 
@@ -194,8 +194,16 @@ impl DialId {
 pub(crate) struct ContainerTiming {
     request_url: Url,
     outcome: DialOutcome,
+    encoded_body_size: u64,
     started: std::time::Instant,
     ended: std::time::Instant,
+}
+
+impl ContainerTiming {
+    fn finish(&mut self, encoded_body_size: u64) {
+        self.encoded_body_size = encoded_body_size;
+        self.ended = std::time::Instant::now();
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -374,10 +382,18 @@ struct SyncedState(Option<String>);
 // https://html.spec.whatwg.org/multipage/document-lifecycle.html#creating-and-initializing-a-document-object
 struct PendingFrameInstall {
     head: ResponseHead,
-    body: Vec<u8>,
+    body: FrameBody,
     referrer: Option<Url>,
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-length
     history: Option<SyncedState>,
+}
+
+enum FrameBody {
+    Bytes(Vec<u8>),
+    Streamed {
+        stream: StreamId,
+        timing: Option<Box<ContainerTiming>>,
+    },
 }
 
 pub(crate) struct FailedDial {
@@ -584,11 +600,11 @@ pub(crate) fn sandboxing_flags(
     let Some(parsed) = world.document(container) else {
         return sandbox;
     };
-    let base = &parsed.document.base;
-    if !crate::dom::tree::is_html_element(base, container.node, "iframe") {
+    let base = parsed.base();
+    if !crate::dom::tree::is_html_element(base, container, "iframe") {
         return sandbox;
     }
-    let attribute = crate::dom::tree::attr(base, container.node, "sandbox");
+    let attribute = crate::dom::tree::attr(base, container, "sandbox");
     crate::protocol::SandboxFlags::parse(attribute).union(sandbox)
 }
 
@@ -602,7 +618,7 @@ enum ParseStep {
 struct ParseWalk {
     document: u32,
     generation: u64,
-    stack: Vec<crate::dom::tree::BlitzId>,
+    stack: Vec<crate::dom::tree::NodeId>,
 }
 
 type SubresourceKey = (Url, Option<::dom::request::CorsSetting>);
@@ -862,10 +878,8 @@ pub(super) fn script_blocking_stylesheet_pending(world: &RefCell<World>) -> bool
     let Some(parsed) = world.main_document() else {
         return false;
     };
-    let base = &parsed.document.base;
-    let connected = |node: crate::dom::tree::NodeId| {
-        node.document == parsed.id && crate::dom::tree::is_connected(base, node.node)
-    };
+    let base = parsed.base();
+    let connected = |node: crate::dom::tree::NodeId| crate::dom::tree::is_connected(base, node);
     if world
         .doc()
         .state
@@ -883,10 +897,7 @@ pub(super) fn script_blocking_stylesheet_pending(world: &RefCell<World>) -> bool
                 rels.split_ascii_whitespace()
                     .any(|rel| rel.eq_ignore_ascii_case("stylesheet"))
             })
-            && world.is_parser_inserted(crate::dom::tree::NodeId {
-                document: parsed.id,
-                node,
-            })
+            && world.is_parser_inserted(node)
             && media_list_type_matches(crate::dom::tree::attr(base, node, "media"), &env_type)
     }) {
         return true;
@@ -896,14 +907,14 @@ pub(super) fn script_blocking_stylesheet_pending(world: &RefCell<World>) -> bool
     let doc = world.doc();
     doc.state.parser_inserted.iter().any(|id| {
         connected(*id)
-            && crate::dom::tree::is_html_element(base, id.node, "link")
-            && crate::dom::tree::attr(base, id.node, "rel").is_some_and(|rels| {
+            && crate::dom::tree::is_html_element(base, *id, "link")
+            && crate::dom::tree::attr(base, *id, "rel").is_some_and(|rels| {
                 rels.split_ascii_whitespace()
                     .any(|rel| rel.eq_ignore_ascii_case("stylesheet"))
             })
-            && media_list_type_matches(crate::dom::tree::attr(base, id.node, "media"), &env_type)
-            && !owners.contains(&id.node)
-            && crate::dom::tree::attr(base, id.node, "href")
+            && media_list_type_matches(crate::dom::tree::attr(base, *id, "media"), &env_type)
+            && !owners.contains(id)
+            && crate::dom::tree::attr(base, *id, "href")
                 .and_then(|href| base.resolve_url(href))
                 .is_some_and(|url| {
                     !doc.state
@@ -914,7 +925,7 @@ pub(super) fn script_blocking_stylesheet_pending(world: &RefCell<World>) -> bool
 }
 
 // https://html.spec.whatwg.org/multipage/semantics.html#has-a-style-sheet-that-is-blocking-scripts
-fn stylesheet_env_type(base: &layout::BaseDocument) -> String {
+fn stylesheet_env_type(base: layout::DocRef<'_>) -> String {
     base.media_type().0.0.to_string()
 }
 
@@ -1243,10 +1254,7 @@ impl Document {
     pub(crate) fn document_root(&self) -> Option<crate::dom::tree::NodeId> {
         self.world
             .borrow()
-            .with_main_document(|parsed| crate::dom::tree::NodeId {
-                document: parsed.id,
-                node: parsed.document.base.root_node().id,
-            })
+            .with_main_document(|parsed| parsed.base().root_node().id)
     }
 
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#attr-iframe-referrerpolicy
@@ -1257,7 +1265,7 @@ impl Document {
     ) -> Option<net::ReferrerPolicy> {
         let world = self.world.borrow();
         world.document(container).and_then(|parsed| {
-            crate::dom::tree::attr(&parsed.document.base, container.node, "referrerpolicy")
+            crate::dom::tree::attr(parsed.base(), container, "referrerpolicy")
                 .and_then(net::ReferrerPolicy::parse)
         })
     }
@@ -1267,7 +1275,7 @@ impl Document {
     pub(crate) fn frame_src(&self, container: crate::dom::tree::NodeId) -> Option<String> {
         let world = self.world.borrow();
         let value = world.document(container).and_then(|parsed| {
-            crate::dom::tree::attr(&parsed.document.base, container.node, "src").map(str::to_owned)
+            crate::dom::tree::attr(parsed.base(), container, "src").map(str::to_owned)
         })?;
         (!value.is_empty()).then_some(value)
     }
@@ -1277,8 +1285,7 @@ impl Document {
     pub(crate) fn frame_srcdoc(&self, container: crate::dom::tree::NodeId) -> Option<String> {
         let world = self.world.borrow();
         world.document(container).and_then(|parsed| {
-            crate::dom::tree::attr(&parsed.document.base, container.node, "srcdoc")
-                .map(str::to_owned)
+            crate::dom::tree::attr(parsed.base(), container, "srcdoc").map(str::to_owned)
         })
     }
 
@@ -1287,7 +1294,7 @@ impl Document {
     pub(crate) fn frame_csp(&self, container: crate::dom::tree::NodeId) -> Option<String> {
         let world = self.world.borrow();
         world.document(container).and_then(|parsed| {
-            crate::dom::tree::attr(&parsed.document.base, container.node, "csp").map(str::to_owned)
+            crate::dom::tree::attr(parsed.base(), container, "csp").map(str::to_owned)
         })
     }
 
@@ -1476,16 +1483,17 @@ impl Document {
             let Some(mut parsed) = world.main_document_mut() else {
                 return Vec::new();
             };
-            let document = parsed.id;
-            let (added, removed) = parsed.document.take_tree_changes(document);
+            let (added, removed) = parsed.document.take_tree_changes();
             if added.is_empty() && removed.is_empty() {
                 return Vec::new();
             }
             self.modulepreload_pending_roots
                 .extend(added.iter().copied());
+            let layout::documents::ParsedMut { nodes, parsed } = parsed.view_mut();
             let layout::documents::BlitzDocument { base, side, .. } = &mut parsed.document;
+            let base = layout::DocRef::new(nodes, base);
             for root in &removed {
-                let mut stack = vec![root.node];
+                let mut stack = vec![*root];
                 while let Some(node) = stack.pop() {
                     side.tracked_images.remove(&node);
                     if let Some(tree) = base.get_node(node) {
@@ -1494,7 +1502,7 @@ impl Document {
                 }
             }
             for root in &added {
-                let mut stack = vec![root.node];
+                let mut stack = vec![*root];
                 while let Some(node) = stack.pop() {
                     // https://html.spec.whatwg.org/multipage/images.html#update-the-image-data
                     if crate::dom::tree::is_html_element(base, node, "img") {
@@ -1507,14 +1515,8 @@ impl Document {
             }
             side.tracked_images
                 .retain(|node| crate::dom::tree::is_connected(base, *node));
-            let images: std::collections::HashSet<crate::dom::tree::NodeId> = side
-                .tracked_images
-                .iter()
-                .map(|node| crate::dom::tree::NodeId {
-                    document,
-                    node: *node,
-                })
-                .collect();
+            let images: std::collections::HashSet<crate::dom::tree::NodeId> =
+                side.tracked_images.iter().copied().collect();
             let previous = std::mem::replace(&mut self.connected_images, images);
             previous
                 .into_iter()
@@ -1537,11 +1539,11 @@ impl Document {
         let Some(parsed) = world.main_document() else {
             return Vec::new();
         };
-        let base = &parsed.document.base;
+        let base = parsed.base();
         // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element — a frame stays while its container is connected.
         known
             .into_iter()
-            .filter(|container| !crate::dom::tree::is_connected(base, container.node))
+            .filter(|container| !crate::dom::tree::is_connected(base, *container))
             .collect()
     }
 
@@ -1649,7 +1651,7 @@ impl Document {
     ) {
         // https://w3c.github.io/hr-time/#dfn-time-origin
         self.begin_navigation();
-        req.delivery = crate::protocol::BodyDelivery::Buffer;
+        req.delivery = crate::protocol::BodyDelivery::Stream;
         self.dials.cancel_frame_loads();
         self.initial_blank.active = false;
         self.queue_dial(QueuedDial {
@@ -2550,24 +2552,19 @@ impl Document {
         let Some(mut parsed) = world.main_document_mut() else {
             return;
         };
-        let root = parsed.document.base.root_node().id;
+        let root = parsed.base().root_node().id;
         // https://developer.chrome.com/docs/extensions/reference/api/scripting#method-insertCSS — an author sheet belongs after the document's own sheets, so it is owned by the document element.
         let owner = match origin {
             ::extensions::StyleOrigin::User => Some(root),
-            ::extensions::StyleOrigin::Author => crate::dom::namespaces::document_element_of(
-                &parsed.document,
-                crate::dom::tree::NodeId {
-                    document: parsed.id,
-                    node: root,
-                },
-            )
-            .map(|node| node.node),
+            ::extensions::StyleOrigin::Author => {
+                crate::dom::namespaces::document_element_of(parsed.doc(), root)
+            }
         };
         let Some(owner) = owner else {
             return;
         };
         let sheet = parsed.document.base.make_stylesheet(&css, style_origin);
-        parsed.document.base.add_stylesheet_for_node(sheet, owner);
+        parsed.base_mut().add_stylesheet_for_node(sheet, owner);
     }
 
     // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time — Chrome injects document_start when the parser creates the document element, before any page script.
@@ -2587,15 +2584,8 @@ impl Document {
         let Some(parsed) = world.main_document() else {
             return false;
         };
-        let root = parsed.document.base.root_node().id;
-        crate::dom::namespaces::document_element_of(
-            &parsed.document,
-            crate::dom::tree::NodeId {
-                document: parsed.id,
-                node: root,
-            },
-        )
-        .is_some()
+        let root = parsed.base().root_node().id;
+        crate::dom::namespaces::document_element_of(parsed.doc(), root).is_some()
     }
 
     // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time
@@ -2773,7 +2763,12 @@ impl Document {
             shared.tree.set_bypass_csp(frame, tab.emulation.bypass_csp);
         }
         self.world.borrow_mut().install_sandbox(tab.popup_sandbox);
-        self.world.borrow().win_mut().own_window = tab.id;
+        {
+            let world = self.world.borrow();
+            let mut window = world.win_mut();
+            window.own_window = tab.id;
+            window.script_created = tab.script_created;
+        }
         self.world.borrow().runtime.tab.set(tab.id);
         if let Some(window_id) = tab.id {
             self.world
@@ -2848,7 +2843,9 @@ impl Document {
 
     // https://html.spec.whatwg.org/multipage/parsing.html#creating-and-inserting-nodes
     fn start_streaming_parser(&mut self) {
-        let mut parsed = Parsed::empty_html(self.blitz_config());
+        let config = self.blitz_config();
+        let documents = Rc::clone(&self.world.borrow().runtime.documents);
+        let mut parsed = documents.borrow_mut().create_empty_html(config);
         parsed.character_set = encoding_rs::UTF_8;
         if let Some(header) = self.response.content_type.as_deref() {
             parsed.content_type = crate::xml::document_content_type(header);
@@ -3005,7 +3002,11 @@ impl Document {
         origin: Option<url::Origin>,
     ) {
         self.install_response(head, body, origin);
-        // https://html.spec.whatwg.org/multipage/window-object.html#the-window-object
+        self.ensure_top_level_realm();
+    }
+
+    // https://html.spec.whatwg.org/multipage/window-object.html#the-window-object
+    fn ensure_top_level_realm(&mut self) {
         if self.js.get().is_none() && self.shared.lock().tree.parent(self.frame).is_none() {
             self.ensure_js_ok();
         }
@@ -3161,6 +3162,7 @@ impl Document {
     pub(crate) fn stop_loading(&mut self) {
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#abort-a-document
         self.dials.abort_document();
+        self.cancel_document_body();
         if let Some(document) = self.streaming_document() {
             self::parser::abort(&self.world, document);
             // https://html.spec.whatwg.org/multipage/parsing.html#abort-a-parser
@@ -3354,6 +3356,7 @@ impl Document {
         if self.world.borrow().main_document_id() != Some(document) {
             return;
         }
+        self.cancel_document_body();
         self.load_fired = false;
         self.dom_content_loaded_fired = false;
         self.pending_document_end = false;
@@ -3423,7 +3426,7 @@ impl Document {
             DialLedger::new(Arc::clone(&self.stop), Arc::clone(&self.wake)),
         );
         old.terminate();
-        self.bodies.streams.cancel_all(&*self.services);
+        self.cancel_bodies();
         // https://websockets.spec.whatwg.org/#close-the-websocket
         for id in std::mem::take(&mut self.websockets) {
             self.services.websocket_cancel(id);
@@ -3620,7 +3623,7 @@ impl Document {
     }
 
     // https://html.spec.whatwg.org/multipage/window-object.html#the-window-object
-    fn skip_nested_html_realm(&self, parsed: &crate::Parsed) -> bool {
+    fn skip_nested_html_realm(&self, parsed: crate::documents::ParsedRef<'_>) -> bool {
         !parsed.xml_document && !html_needs_realm(parsed) && self.builds_realm_on_demand()
     }
 
@@ -3662,13 +3665,17 @@ impl Document {
         true
     }
 
-    fn install_parsed(&mut self, parsed: Parsed) -> bool {
+    fn install_parsed(&mut self, mut parsed: Parsed) -> bool {
         let window = std::mem::replace(&mut self.initial_blank.window, WindowObject::New);
         if self.js.get().is_none() || window == WindowObject::Reused {
             // https://w3c.github.io/webdriver-bidi/#run-webdriver-bidi-preload-scripts — init scripts take the realm even for an iframe's initial about:blank.
             let has_init_scripts = !self.world.borrow().win().init_scripts.borrow().is_empty();
-            let skip_js =
-                (self.defer_js && !has_init_scripts) || self.skip_nested_html_realm(&parsed);
+            let skip_js = {
+                let documents = Rc::clone(&self.world.borrow().runtime.documents);
+                let mut documents = documents.borrow_mut();
+                let view = documents.view_mut(&mut parsed);
+                (self.defer_js && !has_init_scripts) || self.skip_nested_html_realm(view.as_ref())
+            };
             let document = self.world.borrow_mut().replace_document(parsed, window);
             self.register_document(document);
             self.apply_viewport();
@@ -3708,8 +3715,7 @@ impl Document {
             let Some(parsed) = world.main_document() else {
                 return;
             };
-            let base = &parsed.document.base;
-            let document = parsed.id;
+            let base = parsed.base();
             let mut scripts = Vec::new();
             let mut stack = vec![base.root_node().id];
             while let Some(node) = stack.pop() {
@@ -3726,7 +3732,7 @@ impl Document {
                                 .any(|rel| rel.eq_ignore_ascii_case("stylesheet"))
                         }))
                 {
-                    scripts.push(crate::dom::tree::NodeId { document, node });
+                    scripts.push(node);
                 }
             }
             scripts
@@ -3779,10 +3785,10 @@ impl Document {
             return;
         };
         for image in images {
-            if crate::dom::tree::is_connected(&parsed.document.base, image.node)
-                && crate::dom::tree::is_html_element(&parsed.document.base, image.node, "img")
+            if crate::dom::tree::is_connected(parsed.base(), image)
+                && crate::dom::tree::is_html_element(parsed.base(), image, "img")
             {
-                parsed.document.base.restart_image(image.node);
+                parsed.base_mut().restart_image(image);
             }
         }
     }
@@ -3834,7 +3840,7 @@ impl Document {
         let Some(mut parsed) = world.main_document_mut() else {
             return content;
         };
-        let base = &mut parsed.document.base;
+        let base = &mut parsed.base_mut();
         // https://drafts.csswg.org/cssom-view/#scrolling-element
         let root = base.root_element();
         content.0 = content
@@ -3878,7 +3884,7 @@ impl Document {
                 }
                 layout::StyleQuirksMode::NoQuirks => markup5ever::interface::QuirksMode::NoQuirks,
             };
-            crate::dom::forms::initialize_control_state(&mut parsed);
+            crate::dom::forms::initialize_control_state(&mut parsed.view_mut());
         }
         self.stream_guard = None;
         {
@@ -3912,6 +3918,8 @@ impl Document {
         self.response.sniff_content_type();
         // https://html.spec.whatwg.org/multipage/parsing.html#xml-parser
         // https://mimesniff.spec.whatwg.org/#xml-mime-type
+        let config = self.blitz_config();
+        let documents = Rc::clone(&self.world.borrow().runtime.documents);
         let parsed = if let Some(content_type) = self
             .response
             .content_type
@@ -3919,7 +3927,9 @@ impl Document {
             .and_then(crate::xml::navigated_content_type)
         {
             let mut parsed =
-                crate::xml::parse_navigated(&buffer, content_type, self.blitz_config());
+                documents
+                    .borrow_mut()
+                    .parse_xml_navigated(&buffer, content_type, config);
             parsed.character_set = self.response.character_set;
             if let Some(header) = self.response.content_type.as_deref() {
                 parsed.content_type = crate::xml::document_content_type(header);
@@ -3943,7 +3953,7 @@ impl Document {
             } else {
                 buffer
             };
-            let mut parsed = crate::parse_html(&markup, self.blitz_config());
+            let mut parsed = documents.borrow_mut().parse_html(&markup, config);
             parsed.character_set = self.response.character_set;
             // https://html.spec.whatwg.org/multipage/nav-history-apis.html#concept-document-content-type
             if let Some(header) = self.response.content_type.as_deref() {
@@ -3968,8 +3978,7 @@ impl Document {
             let Some(parsed) = world.main_document() else {
                 return;
             };
-            let base = &parsed.document.base;
-            let document = parsed.id;
+            let base = parsed.base();
             let mut handlers = Vec::new();
             let mut stack = vec![base.root_node().id];
             while let Some(node) = stack.pop() {
@@ -3980,7 +3989,7 @@ impl Document {
                 let Some(element) = tree.data.downcast_element() else {
                     continue;
                 };
-                let id = crate::dom::tree::NodeId { document, node };
+                let id = node;
                 for attribute in element.attrs.iter() {
                     if !attribute.name.ns.is_empty() {
                         continue;
@@ -4062,7 +4071,7 @@ impl Document {
         let parser_inserted = doc.state.parser_inserted.contains(&id);
         let (nonce, nonceable) = world.document(id).map_or_else(
             || (String::new(), false),
-            |parsed| crate::csp::element_nonce(&parsed.document.base, id.node, slot),
+            |parsed| crate::csp::element_nonce(parsed.base(), id, slot),
         );
         let mut violations = doc.policy.csp.check_inline(
             &self.url,
@@ -4076,7 +4085,7 @@ impl Document {
         );
         for violation in &mut violations {
             // https://w3c.github.io/webappsec-csp/#report-violation
-            violation.element = Some(id.to_raw());
+            violation.element = Some(id.as_u64());
         }
         violations
     }
@@ -4110,8 +4119,8 @@ impl Document {
         let (nonce, integrity) = world.document(id).map_or_else(
             || (String::new(), String::new()),
             |parsed| {
-                let (nonce, _) = crate::csp::element_nonce(&parsed.document.base, id.node, slot);
-                let integrity = crate::dom::tree::attr(&parsed.document.base, id.node, "integrity")
+                let (nonce, _) = crate::csp::element_nonce(parsed.base(), id, slot);
+                let integrity = crate::dom::tree::attr(parsed.base(), id, "integrity")
                     .unwrap_or_default()
                     .to_owned();
                 (nonce, integrity)
@@ -4133,10 +4142,7 @@ impl Document {
     pub(crate) fn document_node(&self) -> Option<crate::dom::tree::NodeId> {
         self.world
             .borrow()
-            .with_main_document(|parsed| crate::dom::tree::NodeId {
-                document: parsed.id,
-                node: parsed.document.base.root_node().id,
-            })
+            .with_main_document(|parsed| parsed.base().root_node().id)
     }
 
     // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
@@ -4191,7 +4197,7 @@ impl Document {
             self.parse_walk = None;
             return None;
         };
-        let base = &parsed.document.base;
+        let base = parsed.base();
         let document = parsed.id;
         let generation = parsed.document.tree_generation();
         let root = base.root_node().id;
@@ -4211,7 +4217,7 @@ impl Document {
                 continue;
             };
             walk.stack.extend(node.children_iter(base.tree()).rev());
-            let node_id = crate::dom::tree::NodeId { document, node: id };
+            let node_id = id;
             // https://html.spec.whatwg.org/multipage/semantics.html#meta-referrer
             let referrer_meta = crate::dom::tree::is_html_element(base, id, "meta")
                 && crate::dom::tree::attr(base, id, "name")
@@ -4283,7 +4289,7 @@ impl Document {
             let launched = self.dynamic_script_launched(id);
             // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
             if let Some(mut parsed) = self.world.borrow().document_mut(id) {
-                parsed.document.mark_script_started(id.node);
+                parsed.document.mark_script_started(id);
             }
             // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element:html-element-insertion-steps
             self.adopt_pending_frames_before_node(Some(id));
@@ -4363,7 +4369,7 @@ impl Document {
         self.world
             .borrow()
             .document(id)
-            .is_some_and(|parsed| parsed.document.script_already_started(id.node))
+            .is_some_and(|parsed| parsed.document.script_already_started(id))
     }
 
     // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
@@ -4429,7 +4435,7 @@ impl Document {
     fn script_integrity(&self, id: crate::dom::tree::NodeId) -> Option<String> {
         let world = self.world.borrow();
         world.document(id).and_then(|parsed| {
-            crate::dom::tree::attr(&parsed.document.base, id.node, "integrity").map(str::to_owned)
+            crate::dom::tree::attr(parsed.base(), id, "integrity").map(str::to_owned)
         })
     }
 
@@ -4529,20 +4535,14 @@ impl Document {
             .borrow()
             .with_document(container, |parsed| {
                 parsed
-                    .document
-                    .base
-                    .get_node(container.node)
+                    .base()
+                    .get_node(container)
                     .and_then(|node| node.element_data())
                     .map(|element| element.name.local.to_string())
             })
             .flatten();
         let Some(initiator_type) = initiator_type else {
             return;
-        };
-        let encoded = match &timing.outcome.body {
-            crate::protocol::ResponseBody::Bytes(body) => body.len() as u64,
-            crate::protocol::ResponseBody::Undecodable
-            | crate::protocol::ResponseBody::Streamed(_) => 0,
         };
         let end = self.performance_now() - timing.ended.elapsed().as_secs_f64() * 1000.0;
         let dial = DialTiming {
@@ -4554,7 +4554,7 @@ impl Document {
             &timing.outcome,
             &initiator_type,
             dial,
-            encoded,
+            timing.encoded_body_size,
         );
     }
 
@@ -4685,12 +4685,19 @@ impl Document {
                 persisted,
                 from_container,
             } => {
+                let mut outcome = outcome;
+                let body = std::mem::replace(&mut outcome.body, ResponseBody::Bytes(Vec::new()));
+                let encoded_body_size = match &body {
+                    ResponseBody::Bytes(bytes) => bytes.len() as u64,
+                    ResponseBody::Undecodable | ResponseBody::Streamed(_) => 0,
+                };
                 // https://w3c.github.io/webappsec-csp/#should-block-response
-                if redirected
+                let head = if redirected
                     && let Some(embedder) = embedder
                     && let Some(gate) = req.csp.as_deref()
                     && self.note_frame_redirect(embedder, gate, &outcome.final_url, &req.url)
                 {
+                    None
                 } else {
                     self.world.borrow_mut().install_sandbox(sandbox);
                     self.commit_frame_response(
@@ -4700,22 +4707,26 @@ impl Document {
                         req.required_csp.as_deref(),
                         &request_origin,
                         persisted,
-                    );
-                }
-                if from_container && matches!(req.url.scheme(), "http" | "https") {
-                    // https://w3c.github.io/resource-timing/#dom-performanceresourcetiming-responsestatus — a navigation to another origin hides its status, whatever `Timing-Allow-Origin` says.
-                    let status = if outcome.crossed_origin {
-                        0
-                    } else {
-                        outcome.status
-                    };
-                    self.response.container_timing = Some(Box::new(ContainerTiming {
-                        request_url: req.url,
-                        outcome: DialOutcome { status, ..outcome },
-                        started,
-                        ended: std::time::Instant::now(),
-                    }));
-                }
+                    )
+                };
+                let referrer = outcome.referrer.clone();
+                let timing =
+                    (from_container && matches!(req.url.scheme(), "http" | "https")).then(|| {
+                        // https://w3c.github.io/resource-timing/#dom-performanceresourcetiming-responsestatus — a navigation to another origin hides its status, whatever `Timing-Allow-Origin` says.
+                        let status = if outcome.crossed_origin {
+                            0
+                        } else {
+                            outcome.status
+                        };
+                        Box::new(ContainerTiming {
+                            request_url: req.url,
+                            outcome: DialOutcome { status, ..outcome },
+                            encoded_body_size,
+                            started,
+                            ended: std::time::Instant::now(),
+                        })
+                    });
+                self.deliver_frame_body(head, body, referrer, timing);
             }
             DialContext::BlitzResource { id, .. } => {
                 let cors_clean = req.policy.cors().mode == net::cors::RequestMode::Cors;
@@ -4730,6 +4741,25 @@ impl Document {
             self.fire_js(crate::js::JsRealm::process_cookie_changes);
         }
         self.adopt_js_work();
+    }
+
+    // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-element — "If el's preparation-time document is not the same as document, then return."
+    fn execute_external_classic_script(
+        &mut self,
+        element: crate::dom::tree::NodeId,
+        result: Option<(String, String)>,
+    ) {
+        if !self.world.borrow().is_main_document_node(element) {
+            return;
+        }
+        let Some((source, filename)) = result else {
+            self.fire_js(|js| js.fire_node_error(element));
+            return;
+        };
+        self.with_neutralized_document(element, |this| {
+            this.eval_classic(&source, Some(element), 1, &filename);
+        });
+        self.fire_js(|js| js.fire_node_load(element));
     }
 
     // https://html.spec.whatwg.org/multipage/scripting.html#fetch-a-classic-script
@@ -4820,13 +4850,8 @@ impl Document {
                 // https://html.spec.whatwg.org/multipage/parsing.html#execute-the-pending-parsing-blocking-scripts
                 if park_on_stylesheet {
                     self.stylesheet_blocked_external = Some((element, ready));
-                } else if let Some((source, filename)) = ready {
-                    self.with_neutralized_document(element, |this| {
-                        this.eval_classic(&source, Some(element), 1, &filename);
-                    });
-                    self.fire_js(|js| js.fire_node_load(element));
                 } else {
-                    self.fire_js(|js| js.fire_node_error(element));
+                    self.execute_external_classic_script(element, ready);
                 }
                 if unblocks_parser && !park_on_stylesheet {
                     self.resume_unblocked_parser();
@@ -4844,7 +4869,7 @@ impl Document {
         required_csp: Option<&str>,
         request_origin: &url::Origin,
         persisted: crate::protocol::PersistedState,
-    ) {
+    ) -> Option<ResponseHead> {
         let url = &outcome.final_url;
         let mut head = ResponseHead::http(
             outcome.status,
@@ -4864,7 +4889,7 @@ impl Document {
             && !ancestors.is_empty()
             && self.note_frame_ancestors_block(embedder, url, policy, ancestors)
         {
-            return;
+            return None;
         }
         // https://w3c.github.io/webappsec-cspee/#process-response
         if let Some(required) = required_csp
@@ -4880,7 +4905,7 @@ impl Document {
             match decision {
                 net::csp::RequiredCspDecision::Blocked => {
                     self.load_error_document(url);
-                    return;
+                    return None;
                 }
                 net::csp::RequiredCspDecision::AllowedWithRequired => {
                     let required_list = net::csp::List::from_serialized_policy(required);
@@ -4898,21 +4923,46 @@ impl Document {
             }
         }
         self.record_navigated(url);
-        let crate::protocol::ResponseBody::Bytes(body) = &outcome.body else {
-            return;
+        Some(head)
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-lifecycle.html#navigate-html
+    fn deliver_frame_body(
+        &mut self,
+        head: Option<ResponseHead>,
+        body: ResponseBody,
+        referrer: Option<Url>,
+        timing: Option<Box<ContainerTiming>>,
+    ) {
+        let (head, body) = match (head, body) {
+            (Some(head), ResponseBody::Bytes(bytes)) => {
+                self.response.container_timing = timing;
+                (head, FrameBody::Bytes(bytes))
+            }
+            (Some(head), ResponseBody::Streamed(stream)) => {
+                (head, FrameBody::Streamed { stream, timing })
+            }
+            (None, ResponseBody::Streamed(stream)) => {
+                self.services.cancel_stream(stream);
+                self.response.container_timing = timing;
+                return;
+            }
+            (None, ResponseBody::Bytes(_)) | (_, ResponseBody::Undecodable) => {
+                self.response.container_timing = timing;
+                return;
+            }
+        };
+        let install = PendingFrameInstall {
+            head,
+            body,
+            referrer,
+            history: None,
         };
         if self.frame == FrameId::MAIN {
-            // https://html.spec.whatwg.org/multipage/document-lifecycle.html#creating-and-initializing-a-document-object
-            self.set_document_referrer(outcome.referrer.clone());
-            self.install_frame_response(&head, body, None);
-            return;
+            self.install_frame(install);
+        } else {
+            self.pending_frame_install = Some(Box::new(install));
         }
-        self.pending_frame_install = Some(Box::new(PendingFrameInstall {
-            head,
-            body: body.clone(),
-            referrer: outcome.referrer.clone(),
-            history: None,
-        }));
     }
 
     // https://html.spec.whatwg.org/multipage/document-lifecycle.html#creating-and-initializing-a-document-object
@@ -4920,18 +4970,33 @@ impl Document {
         let Some(pending) = self.pending_frame_install.take() else {
             return false;
         };
+        self.install_frame(*pending);
+        true
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-lifecycle.html#creating-and-initializing-a-document-object
+    fn install_frame(&mut self, install: PendingFrameInstall) {
         let PendingFrameInstall {
             head,
             body,
             referrer,
             history,
-        } = *pending;
+        } = install;
         self.set_document_referrer(referrer);
-        self.install_frame_response(&head, &body, None);
+        match body {
+            FrameBody::Bytes(bytes) => self.install_frame_response(&head, &bytes, None),
+            FrameBody::Streamed { stream, timing } => {
+                self.install_head(&head, None);
+                self.stream_document_body(DocumentBody {
+                    stream,
+                    received: 0,
+                    timing,
+                });
+            }
+        }
         if let Some(SyncedState(state)) = history {
             self.update_history_state(state);
         }
-        true
     }
 
     #[must_use]
@@ -4954,17 +5019,15 @@ impl Document {
                 world.is_parser_inserted(node)
                     && world
                         .with_document(node, |parsed| {
-                            let base = &parsed.document.base;
-                            crate::dom::tree::is_connected(base, node.node)
-                                && crate::dom::tree::is_html_element(base, node.node, "link")
-                                && crate::dom::tree::attr(base, node.node, "rel").is_some_and(
-                                    |rels| {
-                                        rels.split_ascii_whitespace()
-                                            .any(|rel| rel.eq_ignore_ascii_case("stylesheet"))
-                                    },
-                                )
+                            let base = parsed.base();
+                            crate::dom::tree::is_connected(base, node)
+                                && crate::dom::tree::is_html_element(base, node, "link")
+                                && crate::dom::tree::attr(base, node, "rel").is_some_and(|rels| {
+                                    rels.split_ascii_whitespace()
+                                        .any(|rel| rel.eq_ignore_ascii_case("stylesheet"))
+                                })
                                 && media_list_type_matches(
-                                    crate::dom::tree::attr(base, node.node, "media"),
+                                    crate::dom::tree::attr(base, node, "media"),
                                     &stylesheet_env_type(base),
                                 )
                         })
@@ -5141,7 +5204,7 @@ impl Document {
         let type_attribute = element.and_then(|element| {
             let world = self.world.borrow();
             let parsed = world.document(element)?;
-            crate::dom::tree::attr(&parsed.document.base, element.node, "type")
+            crate::dom::tree::attr(parsed.base(), element, "type")
                 .and_then(net::mime::parse_mime_type)
         });
         object_resource_type(headers, type_attribute.as_ref(), body).is_some_and(|resource| {
@@ -5238,7 +5301,7 @@ impl Document {
             let world = self.world.borrow();
             let mut parsed = world.main_document_mut()?;
             crate::render::resolve_until_settled(
-                &mut parsed.document.base,
+                &mut parsed.base_mut(),
                 world.runtime.animation_seconds(),
             )
         };
@@ -5354,8 +5417,7 @@ impl Document {
         let world = self.world.borrow();
         if let Some(mut parsed) = world.document_mut_by_id(document) {
             parsed
-                .document
-                .base
+                .base_mut()
                 .deliver_resource(resource_id, resolved_url, bytes, info);
         }
     }
@@ -5380,7 +5442,7 @@ impl Document {
         {
             let world = self.world.borrow();
             if let Some(mut parsed) = world.main_document_mut() {
-                parsed.document.base.flush_pending_image_failures();
+                parsed.base_mut().flush_pending_image_failures();
             }
         }
         self.blitz_response_pending = false;
@@ -5396,7 +5458,7 @@ impl Document {
             let Some(parsed) = world.main_document() else {
                 return;
             };
-            let base = &parsed.document.base;
+            let base = parsed.base();
             let generation = parsed.document.tree_generation();
             let mutation_generation = parsed.document.side.mutation_generation;
             let tree_changed = generation != self.modulepreload_generation;
@@ -5410,12 +5472,7 @@ impl Document {
             if tree_changed {
                 let mut stack: Vec<layout::NodeId> = Vec::new();
                 if parsed.document.side.tree_roots_initialized {
-                    stack.extend(
-                        self.modulepreload_pending_roots
-                            .iter()
-                            .filter(|root| root.document == document)
-                            .map(|root| root.node),
-                    );
+                    stack.extend(self.modulepreload_pending_roots.iter().copied());
                     stack.extend(parsed.document.side.added_roots.iter().copied());
                 } else {
                     stack.push(base.root_node().id);
@@ -5429,18 +5486,18 @@ impl Document {
                     };
                     stack.extend(node.children_iter(base.tree()).rev());
                     if crate::dom::tree::is_html_element(base, id, "link") {
-                        candidates.push(crate::dom::tree::NodeId { document, node: id });
+                        candidates.push(id);
                     }
-                    if let Some(found) = modulepreload_arrival(base, id, document) {
+                    if let Some(found) = modulepreload_arrival(base, id) {
                         arrivals.push(found);
                     }
                 }
             }
             for candidate in &self.modulepreload_candidates {
-                if candidate.document != document || visited.contains(&candidate.node) {
+                if visited.contains(candidate) {
                     continue;
                 }
-                if let Some(found) = modulepreload_arrival(base, candidate.node, document) {
+                if let Some(found) = modulepreload_arrival(base, *candidate) {
                     arrivals.push(found);
                 }
             }
@@ -5455,12 +5512,15 @@ impl Document {
         };
         self.modulepreload_generation = generation;
         self.modulepreload_mutation_generation = mutation_generation;
-        if tree_changed {
-            self.modulepreload_pending_roots
-                .retain(|root| root.document != document);
+        {
+            let world = self.world.borrow();
+            if tree_changed {
+                self.modulepreload_pending_roots
+                    .retain(|root| world.owner_document(*root) != Some(document));
+            }
+            self.modulepreload_candidates
+                .retain(|candidate| world.owner_document(*candidate) == Some(document));
         }
-        self.modulepreload_candidates
-            .retain(|candidate| candidate.document == document);
         self.modulepreload_candidates.extend(candidates);
         for (element, href) in arrivals {
             if self.modulepreload_links.get(&element) == Some(&href) {
@@ -5501,15 +5561,14 @@ impl Document {
             let Some(parsed) = world.main_document() else {
                 return;
             };
-            let base = &parsed.document.base;
+            let base = parsed.base();
             std::mem::take(&mut self.fetched_link_sheets)
                 .into_iter()
                 .filter(|link| {
-                    link.document == parsed.id
-                        && crate::dom::tree::is_stylesheet_link(base, link.node)
-                        && crate::dom::tree::is_connected(base, link.node)
+                    crate::dom::tree::is_stylesheet_link(base, *link)
+                        && crate::dom::tree::is_connected(base, *link)
                 })
-                .partition::<Vec<_>, _>(|link| base.node_has_stylesheet(link.node))
+                .partition::<Vec<_>, _>(|link| base.node_has_stylesheet(*link))
         };
         self.fetched_link_sheets = waiting;
         for link in installed {
@@ -5607,17 +5666,7 @@ impl Document {
         }
         if let Some((element, result)) = self.stylesheet_blocked_external.take() {
             self.world.borrow().doc_mut().state.pending_blocking_script = None;
-            match result {
-                Some((source, filename)) => {
-                    self.with_neutralized_document(element, |this| {
-                        this.eval_classic(&source, Some(element), 1, &filename);
-                    });
-                    self.fire_js(|js| js.fire_node_load(element));
-                }
-                None => {
-                    self.fire_js(|js| js.fire_node_error(element));
-                }
-            }
+            self.execute_external_classic_script(element, result);
             self.adopt_js_work();
             self.resume_unblocked_parser();
             return;
@@ -5625,7 +5674,10 @@ impl Document {
         if let Some((element, source, line)) = self.stylesheet_blocked_inline.take() {
             self.world.borrow().doc_mut().state.pending_blocking_script = None;
             let filename = self.url.as_str().to_owned();
-            self.eval_classic(&source, Some(element), line, &filename);
+            // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-element
+            if self.world.borrow().is_main_document_node(element) {
+                self.eval_classic(&source, Some(element), line, &filename);
+            }
             self.resume_scripts();
             return;
         }
@@ -5758,14 +5810,7 @@ impl Document {
             doc.state.deferred_parser_scripts.pop_front();
             doc.state.classic_script_results.remove(&element);
         }
-        if let Some((source, filename)) = result {
-            self.with_neutralized_document(element, |this| {
-                this.eval_classic(&source, Some(element), 1, &filename);
-            });
-            self.fire_js(|js| js.fire_node_load(element));
-        } else {
-            self.fire_js(|js| js.fire_node_error(element));
-        }
+        self.execute_external_classic_script(element, result);
         Some(true)
     }
 
@@ -5780,12 +5825,12 @@ impl Document {
             .world
             .borrow()
             .with_document(element, |parsed| {
-                parsed.document.script_already_started(element.node)
+                parsed.document.script_already_started(element)
             })
             .unwrap_or(true);
         if !started {
             if let Some(mut parsed) = self.world.borrow().document_mut(element) {
-                parsed.document.mark_script_started(element.node);
+                parsed.document.mark_script_started(element);
             }
             self.prepare_deferred_module(element, &source);
         }
@@ -5848,14 +5893,7 @@ impl Document {
                 doc.state.in_order_scripts.pop_front();
                 doc.state.classic_script_results.remove(&element);
             }
-            if let Some((source, filename)) = result {
-                self.with_neutralized_document(element, |this| {
-                    this.eval_classic(&source, Some(element), 1, &filename);
-                });
-                self.fire_js(|js| js.fire_node_load(element));
-            } else {
-                self.fire_js(|js| js.fire_node_error(element));
-            }
+            self.execute_external_classic_script(element, result);
         }
     }
 
@@ -5864,10 +5902,10 @@ impl Document {
     // https://html.spec.whatwg.org/multipage/dom.html#dom-document-currentscript
     pub(super) fn element_in_document(&self, element: crate::dom::tree::NodeId) -> bool {
         let world = self.world.borrow();
-        world.main_document_id() == Some(element.document)
+        world.is_main_document_node(element)
             && world
                 .with_document(element, |parsed| {
-                    crate::dom::tree::is_connected(&parsed.document.base, element.node)
+                    crate::dom::tree::is_connected(parsed.base(), element)
                 })
                 .unwrap_or(false)
     }
@@ -5879,12 +5917,15 @@ impl Document {
         element: crate::dom::tree::NodeId,
         body: impl FnOnce(&mut Self) -> R,
     ) -> R {
+        let Some(document) = self.world.borrow().owner_document(element) else {
+            return body(self);
+        };
         {
             let world = self.world.borrow();
             let mut doc = world.doc_mut();
             doc.state
                 .ignore_destructive_writes
-                .entry(element.document)
+                .entry(document)
                 .and_modify(|count| *count = count.saturating_add(1))
                 .or_insert(std::num::NonZeroUsize::MIN);
         }
@@ -5893,13 +5934,13 @@ impl Document {
             let world = self.world.borrow();
             let mut doc = world.doc_mut();
             let counters = &mut doc.state.ignore_destructive_writes;
-            if let Some(count) = counters.get(&element.document).copied() {
+            if let Some(count) = counters.get(&document).copied() {
                 match std::num::NonZeroUsize::new(count.get() - 1) {
                     Some(rest) => {
-                        counters.insert(element.document, rest);
+                        counters.insert(document, rest);
                     }
                     None => {
-                        counters.remove(&element.document);
+                        counters.remove(&document);
                     }
                 }
             }
@@ -6368,7 +6409,7 @@ impl Document {
             let fetch_id = self.next_blitz_fetch_id;
             self.next_blitz_fetch_id = self.next_blitz_fetch_id.wrapping_add(1).max(1);
             let incoming = fetch.request;
-            let element = self.subresource_element(incoming.node);
+            let element = incoming.node;
             let (policy, destination) = subresource_request(
                 incoming.kind,
                 crate::protocol::cross_origin(incoming.crossorigin),
@@ -6453,13 +6494,13 @@ impl Document {
             let Some(parsed) = world.document(element) else {
                 return false;
             };
-            let base = &parsed.document.base;
-            crate::dom::tree::is_html_element(base, element.node, "img")
-                && (crate::dom::tree::attr(base, element.node, "srcset").is_some()
-                    || crate::dom::tree::ancestor_chain(base, element.document, element.node)
+            let base = parsed.base();
+            crate::dom::tree::is_html_element(base, element, "img")
+                && (crate::dom::tree::attr(base, element, "srcset").is_some()
+                    || crate::dom::tree::ancestor_chain(base, element)
                         .iter()
                         .any(|ancestor| {
-                            crate::dom::tree::is_html_element(base, ancestor.node, "picture")
+                            crate::dom::tree::is_html_element(base, *ancestor, "picture")
                         }))
         });
         if is_imageset {
@@ -6513,7 +6554,7 @@ impl Document {
         if superseded {
             let world = self.world.borrow();
             if let Some(mut parsed) = world.document_mut_by_id(document) {
-                parsed.document.base.fail_resource(
+                parsed.base_mut().fail_resource(
                     resource_id,
                     key.url.to_string(),
                     "superseded".to_owned(),
@@ -6678,13 +6719,6 @@ impl Document {
         })
     }
 
-    fn subresource_element(&self, node: Option<::dom::NodeId>) -> Option<crate::dom::tree::NodeId> {
-        let document = self.world.borrow().main_document().map(|parsed| parsed.id);
-        document
-            .zip(node)
-            .map(|(document, node)| crate::dom::tree::NodeId { document, node })
-    }
-
     fn queue_image_event(&mut self, event: Task) {
         if self.world.borrow().doc().parser_active {
             self.deferred_image_events
@@ -6697,22 +6731,16 @@ impl Document {
 
     // https://html.spec.whatwg.org/multipage/images.html#update-the-image-data
     fn drain_image_settlements(&mut self) {
-        let (document, settlements) = {
+        let settlements = {
             let world = self.world.borrow();
-            world
-                .main_document_mut()
-                .map(|mut parsed| (parsed.id, parsed.document.base.take_image_settlements()))
-                .unzip()
+            let Some(mut parsed) = world.main_document_mut() else {
+                return;
+            };
+            parsed.document.base.take_image_settlements()
         };
         let mut settled_image = false;
-        let Some(document) = document else {
-            return;
-        };
-        for settlement in settlements.unwrap_or_default() {
-            let element = crate::dom::tree::NodeId {
-                document,
-                node: settlement.node,
-            };
+        for settlement in settlements {
+            let element = settlement.node;
             match settlement.outcome {
                 layout::ImageOutcome::Started { delays_load_event } => {
                     if delays_load_event {
@@ -6823,9 +6851,8 @@ impl Document {
 }
 
 fn modulepreload_arrival(
-    base: &layout::BaseDocument,
+    base: layout::DocRef<'_>,
     id: layout::NodeId,
-    document: u32,
 ) -> Option<(crate::dom::tree::NodeId, String)> {
     if !crate::dom::tree::is_html_element(base, id, "link")
         || !crate::dom::tree::is_connected(base, id)
@@ -6840,10 +6867,7 @@ fn modulepreload_arrival(
         return None;
     }
     let url = crate::dom::tree::attr(base, id, "href").and_then(|href| base.resolve_url(href))?;
-    Some((
-        crate::dom::tree::NodeId { document, node: id },
-        url.to_string(),
-    ))
+    Some((id, url.to_string()))
 }
 
 fn evict_oldest_diagnostic(events: &mut VecDeque<(u64, RendererEvent)>) -> bool {
@@ -6853,8 +6877,8 @@ fn evict_oldest_diagnostic(events: &mut VecDeque<(u64, RendererEvent)>) -> bool 
     events.remove(index).is_some()
 }
 
-fn html_needs_realm(parsed: &crate::Parsed) -> bool {
-    let base = &parsed.document.base;
+fn html_needs_realm(parsed: crate::documents::ParsedRef<'_>) -> bool {
+    let base = parsed.base();
     let mut stack = vec![base.root_node().id];
     while let Some(id) = stack.pop() {
         let Some(node) = base.get_node(id) else {
