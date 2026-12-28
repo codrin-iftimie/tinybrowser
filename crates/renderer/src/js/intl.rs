@@ -167,6 +167,18 @@ fn install_locale_functions(globals: &Object<'_>) -> Result<()> {
         }),
     )?;
     globals.set(
+        "__tbIntlMaximizeLocale",
+        Func::from(|ctx: Ctx<'_>, tag: String| {
+            intl_data(&ctx).map(|data| maximize_locale(&data.canonicalizer, &data.expander, &tag))
+        }),
+    )?;
+    globals.set(
+        "__tbIntlMinimizeLocale",
+        Func::from(|ctx: Ctx<'_>, tag: String| {
+            intl_data(&ctx).map(|data| minimize_locale(&data.canonicalizer, &data.expander, &tag))
+        }),
+    )?;
+    globals.set(
         "__tbIntlResolveLocale",
         Func::from(|ctx: Ctx<'_>, tag: String| {
             intl_data(&ctx).map(|data| resolve_locale(&data.expander, &tag))
@@ -360,6 +372,30 @@ fn canonicalize_locale(canonicalizer: &LocaleCanonicalizer, tag: &str) -> Option
     let mut locale = tag.parse::<Locale>().ok()?;
     canonicalizer.canonicalize(&mut locale);
     Some(locale.to_string())
+}
+
+// https://tc39.es/ecma402/#sec-intl.locale.prototype.maximize
+fn maximize_locale(
+    canonicalizer: &LocaleCanonicalizer,
+    expander: &LocaleExpander,
+    tag: &str,
+) -> Option<String> {
+    let canonical = canonicalize_locale(canonicalizer, tag)?;
+    let mut locale = canonical.parse::<Locale>().ok()?;
+    expander.maximize(&mut locale.id);
+    Some(locale.id.to_string())
+}
+
+// https://tc39.es/ecma402/#sec-intl.locale.prototype.minimize
+fn minimize_locale(
+    canonicalizer: &LocaleCanonicalizer,
+    expander: &LocaleExpander,
+    tag: &str,
+) -> Option<String> {
+    let canonical = canonicalize_locale(canonicalizer, tag)?;
+    let mut locale = canonical.parse::<Locale>().ok()?;
+    expander.minimize(&mut locale.id);
+    Some(locale.id.to_string())
 }
 
 fn format_number_args(ctx: &Ctx<'_>, provider: &IntlProvider, args: &Array<'_>) -> Result<String> {

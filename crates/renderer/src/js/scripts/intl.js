@@ -4,6 +4,8 @@ import {
 
 (function() {
   const nativeCanonicalLocale = host.__tbIntlCanonicalLocale;
+  const nativeMaximizeLocale = host.__tbIntlMaximizeLocale;
+  const nativeMinimizeLocale = host.__tbIntlMinimizeLocale;
   const nativeResolveLocale = host.__tbIntlResolveLocale;
   const nativeDefaultLocale = host.__tbIntlDefaultLocale;
   const nativeCurrencyDigits = host.__tbIntlCurrencyDigits;
@@ -20,6 +22,8 @@ import {
   const nativeCanonicalTimeZone = host.__tbIntlCanonicalTimeZone;
   const nativeZoneOffsetSeconds = host.__tbIntlZoneOffsetSeconds;
   delete host.__tbIntlCanonicalLocale;
+  delete host.__tbIntlMaximizeLocale;
+  delete host.__tbIntlMinimizeLocale;
   delete host.__tbIntlResolveLocale;
   delete host.__tbIntlDefaultLocale;
   delete host.__tbIntlCurrencyDigits;
@@ -1403,6 +1407,225 @@ import {
     [Symbol.toStringTag]: { value: 'Intl.Segmenter', configurable: true },
   });
 
+  // https://tc39.es/ecma402/#locale-objects
+  const localeSlots = host.slots();
+  const localeSlotsGet = localeSlots.get.bind(localeSlots);
+  const localeSlotsSet = localeSlots.set.bind(localeSlots);
+
+  // https://tc39.es/ecma402/#sec-unicode-locale-extension — the -u- keywords Intl.Locale exposes, in the tag's own spelling.
+  function readLocaleInfo(tag) {
+    const parts = tag.split('-');
+    const info = {
+      baseName: '', language: parts[0], script: '', region: '',
+      calendar: '', collation: '', hourCycle: '', caseFirst: '',
+      numberingSystem: '', numeric: false, timeZone: '',
+    };
+    let index = 1;
+    if (parts[index] !== undefined && parts[index].length === 4) {
+      info.script = parts[index];
+      index += 1;
+    }
+    if (parts[index] !== undefined && (parts[index].length === 2 || parts[index].length === 3)) {
+      info.region = parts[index];
+      index += 1;
+    }
+    // https://tc39.es/ecma402/#sec-variants — variants stay in the base name but carry no getter.
+    while (parts[index] !== undefined &&
+        (parts[index].length >= 5 ||
+          (parts[index].length === 4 && parts[index][0] >= '0' && parts[index][0] <= '9'))) {
+      index += 1;
+    }
+    info.baseName = parts.slice(0, index).join('-');
+    let unicode = false;
+    while (index < parts.length) {
+      const part = parts[index];
+      if (part.length === 1) {
+        unicode = part === 'u';
+        index += 1;
+        continue;
+      }
+      if (!unicode || part.length !== 2) {
+        index += 1;
+        continue;
+      }
+      const key = part;
+      index += 1;
+      const values = [];
+      while (index < parts.length && parts[index].length > 2) {
+        arrayPush(values, parts[index]);
+        index += 1;
+      }
+      const value = values.join('-');
+      if (key === 'ca') info.calendar = value;
+      else if (key === 'co') info.collation = value;
+      else if (key === 'hc') info.hourCycle = value;
+      else if (key === 'kf') info.caseFirst = value;
+      else if (key === 'kn') info.numeric = value === '' || value === 'true';
+      else if (key === 'nu') info.numberingSystem = value;
+      else if (key === 'tz') info.timeZone = value;
+    }
+    return info;
+  }
+
+  function localeOption(options, name) {
+    const value = options[name];
+    if (value === undefined) return undefined;
+    return toStringValue(value);
+  }
+
+  // https://tc39.es/ecma402/#sec-apply-options-to-tag
+  // https://tc39.es/ecma402/#sec-apply-unicode-extension-to-tag
+  function applyLocaleOptions(canonical, options) {
+    if (options === undefined) return canonical;
+    options = newOptionsObject(options);
+    const info = readLocaleInfo(canonical);
+    const language = localeOption(options, 'language');
+    const script = localeOption(options, 'script');
+    const region = localeOption(options, 'region');
+    if (language !== undefined && !regexpTest(/^[a-zA-Z]{2,3}$/, language)) {
+      throw new RangeError('invalid language: ' + language);
+    }
+    if (script !== undefined && !regexpTest(/^[a-zA-Z]{4}$/, script)) {
+      throw new RangeError('invalid script: ' + script);
+    }
+    if (region !== undefined && !regexpTest(/^([a-zA-Z]{2}|[0-9]{3})$/, region)) {
+      throw new RangeError('invalid region: ' + region);
+    }
+    let tag = language !== undefined ? stringToLowerCase(language) : info.language;
+    const finalScript = script !== undefined ? script : info.script;
+    const finalRegion = region !== undefined ? region : info.region;
+    if (finalScript !== '') tag += '-' + stringToUpperCase(finalScript[0]) +
+      stringToLowerCase(stringSlice(finalScript, 1));
+    if (finalRegion !== '') tag += '-' + stringToUpperCase(finalRegion);
+    const baseLength = info.baseName.length;
+    const rest = baseLength < canonical.length ? stringSlice(canonical, baseLength) : '';
+    // shortcut: only the -u- keywords Intl.Locale exposes survive an options object that sets one of them; other -u- keys are dropped.
+    const calendar = localeOption(options, 'calendar');
+    const collation = localeOption(options, 'collation');
+    const hourCycle = localeOption(options, 'hourCycle');
+    const caseFirst = localeOption(options, 'caseFirst');
+    const numberingSystem = localeOption(options, 'numberingSystem');
+    const numeric = options.numeric;
+    const timeZone = localeOption(options, 'timeZone');
+    const touched = calendar !== undefined || collation !== undefined ||
+      hourCycle !== undefined || caseFirst !== undefined ||
+      numberingSystem !== undefined || numeric !== undefined || timeZone !== undefined;
+    if (!touched) return nativeCanonicalLocale(tag + rest);
+    const merged = {
+      calendar: calendar !== undefined ? calendar : info.calendar,
+      collation: collation !== undefined ? collation : info.collation,
+      hourCycle: hourCycle !== undefined ? hourCycle : info.hourCycle,
+      caseFirst: caseFirst !== undefined ? caseFirst : info.caseFirst,
+      numberingSystem: numberingSystem !== undefined ? numberingSystem : info.numberingSystem,
+      numeric: numeric !== undefined ? booleanConstructor(numeric) : info.numeric,
+      timeZone: timeZone !== undefined ? timeZone : info.timeZone,
+    };
+    const keys = [];
+    if (merged.calendar !== '') arrayPush(keys, 'ca-' + merged.calendar);
+    if (merged.collation !== '') arrayPush(keys, 'co-' + merged.collation);
+    if (merged.hourCycle !== '') arrayPush(keys, 'hc-' + merged.hourCycle);
+    if (merged.caseFirst !== '') arrayPush(keys, 'kf-' + merged.caseFirst);
+    if (merged.numeric) arrayPush(keys, 'kn-true');
+    if (merged.numberingSystem !== '') arrayPush(keys, 'nu-' + merged.numberingSystem);
+    if (merged.timeZone !== '') arrayPush(keys, 'tz-' + merged.timeZone);
+    let extension = '';
+    for (let index = 0; index < keys.length; index += 1) extension += '-' + keys[index];
+    return nativeCanonicalLocale(extension === '' ? tag : tag + '-u' + extension);
+  }
+
+  // https://tc39.es/ecma402/#sec-intl.locale
+  function Locale(tag, options) {
+    if (!new.target) throw new TypeError("Constructor Intl.Locale requires 'new'");
+    const canonical = nativeCanonicalLocale(toStringValue(tag));
+    if (canonical === undefined) throw new RangeError('invalid language tag: ' + tag);
+    const resolved = applyLocaleOptions(canonical, options);
+    if (resolved === undefined) throw new RangeError('invalid language tag: ' + tag);
+    const info = readLocaleInfo(resolved);
+    info.tag = resolved;
+    localeSlotsSet(this, info);
+  }
+  Object.defineProperty(Locale, 'length', { value: 1 });
+
+  // https://tc39.es/ecma402/#sec-intl.locale.prototype.maximize
+  function localeWith(computed) {
+    return function() {
+      const slots = localeSlotsGet(this);
+      if (!slots) throw new TypeError('incompatible Intl.Locale receiver');
+      const result = objectCreate(Locale.prototype);
+      const tag = computed(slots.tag);
+      const info = readLocaleInfo(tag);
+      info.tag = tag;
+      localeSlotsSet(result, info);
+      return result;
+    };
+  }
+
+  function localeGetter(compute) {
+    return {
+      get: function() {
+        const slots = localeSlotsGet(this);
+        if (!slots) throw new TypeError('incompatible Intl.Locale receiver');
+        return compute(slots);
+      },
+      configurable: true,
+    };
+  }
+
+  // Unset subtags and keywords read as undefined, as in V8.
+  function localeField(name) {
+    return localeGetter((slots) => (slots[name] !== '' ? slots[name] : undefined));
+  }
+
+  Object.defineProperties(Locale.prototype, {
+    baseName: localeGetter((slots) => slots.baseName),
+    language: localeGetter((slots) => slots.language),
+    script: localeField('script'),
+    region: localeField('region'),
+    calendar: localeField('calendar'),
+    collation: localeField('collation'),
+    hourCycle: localeField('hourCycle'),
+    caseFirst: localeField('caseFirst'),
+    numberingSystem: localeField('numberingSystem'),
+    numeric: localeGetter((slots) => slots.numeric),
+    timeZone: localeField('timeZone'),
+    maximize: {
+      value: localeWith((tag) => nativeMaximizeLocale(tag)),
+      writable: true,
+      configurable: true,
+    },
+    minimize: {
+      value: localeWith((tag) => nativeMinimizeLocale(tag)),
+      writable: true,
+      configurable: true,
+    },
+    getTextInfo: {
+      value: function getTextInfo() {
+        const slots = localeSlotsGet(this);
+        if (!slots) throw new TypeError('incompatible Intl.Locale receiver');
+        return { direction: localeDirection(slots.language) };
+      },
+      writable: true,
+      configurable: true,
+    },
+    toString: {
+      value: function toString() {
+        const slots = localeSlotsGet(this);
+        if (!slots) throw new TypeError('incompatible Intl.Locale receiver');
+        return slots.tag;
+      },
+      writable: true,
+      configurable: true,
+    },
+    [Symbol.toStringTag]: { value: 'Intl.Locale', configurable: true },
+  });
+  Object.defineProperty(Locale, 'prototype', { writable: false });
+
+  // https://www.unicode.org/reports/tr35/#Layout_Orientation — right-to-left scripts by language.
+  function localeDirection(language) {
+    const rtl = ['ar', 'arc', 'ckb', 'dv', 'fa', 'he', 'ks', 'ku', 'ps', 'sd', 'ug', 'ur', 'yi'];
+    return arrayIndexOf(rtl, language) >= 0 ? 'rtl' : 'ltr';
+  }
+
   const IntlObject = {};
   Object.defineProperties(IntlObject, {
     Collator: { value: Collator, writable: true, configurable: true },
@@ -1412,6 +1635,7 @@ import {
     RelativeTimeFormat: { value: RelativeTimeFormat, writable: true, configurable: true },
     ListFormat: { value: ListFormat, writable: true, configurable: true },
     Segmenter: { value: Segmenter, writable: true, configurable: true },
+    Locale: { value: Locale, writable: true, configurable: true },
     getCanonicalLocales: {
       // https://402.ecma-international.org/#sec-intl.getcanonicallocales
       value: function getCanonicalLocales(locales) {
