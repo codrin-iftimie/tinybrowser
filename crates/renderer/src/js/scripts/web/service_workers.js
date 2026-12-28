@@ -474,6 +474,10 @@ import { __tbIsReadableStream } from './stream_data.js';
     const fetchUnanswered = (eventId, error) => {
       host.__tbServiceWorkerFetchResult(eventId, false, 0, String(error || ''), '[]', null);
     };
+    // https://w3c.github.io/ServiceWorker/#fetch-event-respondwith — a worker that answers with an error response fails the request; it does not fall back to the network.
+    const fetchFailed = (eventId, error) => {
+      host.__tbServiceWorkerFetchResult(eventId, true, 0, String(error || ''), '[]', null);
+    };
     const fetchEvent = (payload) => {
       const eventId = payload.event;
       const source = payload.request;
@@ -518,13 +522,12 @@ import { __tbIsReadableStream } from './stream_data.js';
       event.__response.then(
         (response) => {
           try {
-            if (
-              response === null ||
-              response === undefined ||
-              typeof response.status !== 'number' ||
-              response.status === 0
-            ) {
-              fetchUnanswered(eventId, 'no response');
+            if (response === null || response === undefined || typeof response.status !== 'number') {
+              fetchFailed(eventId, 'not a response');
+              return;
+            }
+            if (response.status === 0) {
+              fetchFailed(eventId);
               return;
             }
             const headers = [];

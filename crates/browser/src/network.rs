@@ -1967,7 +1967,7 @@ impl TabNetworkHandle {
             }
             if let Some(answered) = self
                 .service_worker_answer(service_worker, &effective, request_meta.as_ref())
-                .await
+                .await?
             {
                 return Ok(answered);
             }
@@ -2416,10 +2416,12 @@ impl TabNetworkHandle {
         )>,
         request: &DialRequest,
         meta: Option<&RequestMeta>,
-    ) -> Option<DialOutcome> {
-        let (broker, client) = service_worker?;
+    ) -> Result<Option<DialOutcome>, DialFailure> {
+        let Some((broker, client)) = service_worker else {
+            return Ok(None);
+        };
         if matches!(request.policy, renderer::RequestPolicy::FrameLoad) {
-            return None;
+            return Ok(None);
         }
         let service_workers::FetchOutcome::Responded {
             status,
@@ -2428,10 +2430,14 @@ impl TabNetworkHandle {
             body,
         } = broker.fetch(client, service_worker_request(request)).await
         else {
-            return None;
+            return Ok(None);
         };
+        // https://w3c.github.io/ServiceWorker/#fetch-event-respondwith — a worker that answers with an error response fails the request itself instead of passing it to the network.
+        if status == 0 {
+            return Err(DialFailure::Connect);
+        }
         // shortcut: a response a worker answered stores no cookie, because the request it would store them from is not kept here; upgrade when a mocked response sets one.
-        Some(self.synthetic_dial_outcome(
+        Ok(Some(self.synthetic_dial_outcome(
             None,
             meta,
             SyntheticResponse {
@@ -2442,7 +2448,7 @@ impl TabNetworkHandle {
                 body,
                 emit_started: true,
             },
-        ))
+        )))
     }
 
     fn synthetic_dial_outcome(

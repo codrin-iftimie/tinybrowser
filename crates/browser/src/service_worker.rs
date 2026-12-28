@@ -2097,6 +2097,8 @@ impl ServiceWorkerBroker {
             let Some(worker) = controller else {
                 return;
             };
+            let url = request.url.clone();
+            logging::trace!(target: "browser::service_worker", "fetch {url}: dispatch to worker {worker}");
             state.next_fetch = state.next_fetch.saturating_add(1);
             let event = state.next_fetch;
             state.fetch_waiters.insert(event, (worker, sender));
@@ -2141,6 +2143,7 @@ impl ServiceWorkerBroker {
             {
                 return;
             }
+            logging::trace!(target: "browser::service_worker", "fetch result worker {worker} event {event}: {}", match &outcome { FetchOutcome::Responded { status, headers, body, .. } => format!("{status} {} bytes headers={headers:?}", body.len()), FetchOutcome::Failed => "failed".to_owned() });
             if let Some((owner, sender)) = state.fetch_waiters.remove(&event) {
                 if owner == worker {
                     let _ = sender.send(outcome);
