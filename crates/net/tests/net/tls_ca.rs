@@ -113,3 +113,22 @@ async fn accept_invalid_certs_skips_certificate_validation() {
     assert_eq!(response.status(), 200);
     server.join().expect("server");
 }
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Security/#method-setIgnoreCertificateErrors
+#[tokio::test]
+async fn the_ignore_certificate_errors_switch_accepts_an_unknown_certificate_at_runtime() {
+    let (url, server) = https_server(1);
+    let agent = agent(Vec::new());
+    agent
+        .send(navigation(&url))
+        .await
+        .expect_err("an unknown self-signed certificate is not trustworthy");
+
+    agent.set_accept_invalid_certs(true);
+    let accepted = agent
+        .send(navigation(&url))
+        .await
+        .expect("the switch makes the same agent accept an unknown certificate");
+    assert_eq!(accepted.status(), 200);
+    server.join().expect("server");
+}

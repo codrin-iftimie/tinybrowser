@@ -349,7 +349,7 @@ impl HttpEngine {
         if !secure {
             return Ok(stream);
         }
-        let tls = self.websocket_tls.clone();
+        let tls = self.tls().websocket_tls.clone();
         let stream = match deadline {
             Some(deadline) => tokio::time::timeout_at(deadline, tls.connect(&host, stream))
                 .await

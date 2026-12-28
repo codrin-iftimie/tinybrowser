@@ -117,6 +117,11 @@ impl std::fmt::Debug for Agent {
 }
 
 impl Agent {
+    // https://chromedevtools.github.io/devtools-protocol/tot/Security/#method-setIgnoreCertificateErrors
+    pub fn set_accept_invalid_certs(&self, accept: bool) {
+        self.transport.set_accept_invalid_certs(accept);
+    }
+
     // https://fetch.spec.whatwg.org/#concept-http-network-fetch
     #[must_use]
     pub fn with_transport(options: AgentOptions, transport: Arc<dyn Transport>) -> Agent {

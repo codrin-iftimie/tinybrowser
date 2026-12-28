@@ -115,6 +115,7 @@
     "Runtime.releaseObjectGroup",
     "Runtime.runIfWaitingForDebugger",
     "Runtime.runScript",
+    "Security.setIgnoreCertificateErrors",
     "Storage.clearCookies",
     "Storage.getCookies",
     "Storage.getStorageKey",

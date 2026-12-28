@@ -4,6 +4,7 @@ use std::fmt;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
@@ -296,7 +297,7 @@ impl ProxiedClient {
 }
 
 #[derive(Clone, Default)]
-struct ProxyRoutes {
+pub(crate) struct ProxyRoutes {
     http: Option<ProxiedClient>,
     https: Option<ProxiedClient>,
     socks: Option<ProxiedClient>,
@@ -322,13 +323,21 @@ impl ProxyRoutes {
 
 #[derive(Clone)]
 pub(crate) struct HttpEngine {
-    clients: PnaClients,
-    proxied: ProxyRoutes,
+    verifying: TlsClients,
+    // https://chromedevtools.github.io/devtools-protocol/tot/Security/#method-setIgnoreCertificateErrors — a session may accept invalid certificates at any time, so both connector sets stay ready and the flag picks one per dial
+    accepting: TlsClients,
+    accept_invalid_certs: Arc<AtomicBool>,
     dial_gates: Arc<SyncMutex<BoundedHostMap<Arc<DialGate>>>>,
     pub(crate) sockets: Arc<SocketLimits>,
     // https://websockets.spec.whatwg.org/#websocket-opening-handshake — ws switches through the http proxy rules and wss through https, the same mapping the fetch path uses.
     pub(crate) proxy: ProxyRules,
     pub(crate) host_map: HostMap,
+}
+
+#[derive(Clone)]
+pub(crate) struct TlsClients {
+    clients: PnaClients,
+    pub(crate) proxied: ProxyRoutes,
     // https://www.rfc-editor.org/rfc/rfc8441#section-4 — a websocket dial speaks HTTP/1.1, so it uses a connector that never negotiates h2
     pub(crate) websocket_tls: tokio_native_tls::TlsConnector,
 }
@@ -447,7 +456,7 @@ impl fmt::Debug for HttpEngine {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("HttpEngine")
-            .field("has_proxy", &self.proxied.is_active())
+            .field("has_proxy", &self.verifying.proxied.is_active())
             .finish_non_exhaustive()
     }
 }
@@ -551,13 +560,57 @@ impl HttpEngine {
         tls_cas: &[TrustedCa],
         accept_invalid_certs: bool,
     ) -> Self {
+        let verifying = TlsClients::new(&proxy, &host_map, tls_cas, false);
+        let accepting = TlsClients::new(&proxy, &host_map, tls_cas, true);
+        Self {
+            verifying,
+            accepting,
+            accept_invalid_certs: Arc::new(AtomicBool::new(accept_invalid_certs)),
+            dial_gates: Arc::new(SyncMutex::new(BoundedHostMap::new(MAX_DIAL_GATES))),
+            sockets: Arc::new(SocketLimits::new()),
+            proxy,
+            host_map,
+        }
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Security/#method-setIgnoreCertificateErrors
+    pub fn set_accept_invalid_certs(&self, accept: bool) {
+        self.accept_invalid_certs.store(accept, Ordering::Relaxed);
+    }
+
+    pub(crate) fn tls(&self) -> &TlsClients {
+        if self.accept_invalid_certs.load(Ordering::Relaxed) {
+            &self.accepting
+        } else {
+            &self.verifying
+        }
+    }
+
+    fn dial_gate(&self, key: &str) -> Arc<DialGate> {
+        let mut gates = self.dial_gates.lock();
+        if let Some(gate) = gates.get(key) {
+            return Arc::clone(gate);
+        }
+        let gate = Arc::new(DialGate::new());
+        gates.insert(key.to_owned(), Arc::clone(&gate));
+        gate
+    }
+}
+
+impl TlsClients {
+    fn new(
+        proxy: &ProxyRules,
+        host_map: &HostMap,
+        tls_cas: &[TrustedCa],
+        accept_invalid_certs: bool,
+    ) -> Self {
         let system = GaiResolver::new();
         let tls = tls_connector(tls_cas, accept_invalid_certs);
         let websocket_tls = websocket_tls_connector(tls_cas, accept_invalid_certs);
         let clients = PnaClients {
-            public: pna_client(AddressSpace::Public, &host_map, &system, &tls),
-            private: pna_client(AddressSpace::Private, &host_map, &system, &tls),
-            local: pna_client(AddressSpace::Local, &host_map, &system, &tls),
+            public: pna_client(AddressSpace::Public, host_map, &system, &tls),
+            private: pna_client(AddressSpace::Private, host_map, &system, &tls),
+            local: pna_client(AddressSpace::Local, host_map, &system, &tls),
         };
         let proxy_resolver = HostResolver {
             host_map: host_map.clone(),
@@ -590,7 +643,6 @@ impl HttpEngine {
                 ))))
             }
         };
-        let websocket_proxy = proxy.clone();
         let proxied = if proxy.is_empty() {
             ProxyRoutes::default()
         } else {
@@ -598,28 +650,14 @@ impl HttpEngine {
                 http: proxy.http.as_ref().map(tunnel),
                 https: proxy.https.as_ref().map(tunnel),
                 socks: proxy.socks.as_ref().map(socks),
-                bypass: proxy,
+                bypass: proxy.clone(),
             }
         };
         Self {
             clients,
             proxied,
-            dial_gates: Arc::new(SyncMutex::new(BoundedHostMap::new(MAX_DIAL_GATES))),
-            sockets: Arc::new(SocketLimits::new()),
-            proxy: websocket_proxy,
-            host_map,
             websocket_tls,
         }
-    }
-
-    fn dial_gate(&self, key: &str) -> Arc<DialGate> {
-        let mut gates = self.dial_gates.lock();
-        if let Some(gate) = gates.get(key) {
-            return Arc::clone(gate);
-        }
-        let gate = Arc::new(DialGate::new());
-        gates.insert(key.to_owned(), Arc::clone(&gate));
-        gate
     }
 }
 
@@ -669,6 +707,11 @@ fn hyper_request(
 }
 
 impl Transport for HttpEngine {
+    // https://chromedevtools.github.io/devtools-protocol/tot/Security/#method-setIgnoreCertificateErrors
+    fn set_accept_invalid_certs(&self, accept: bool) {
+        HttpEngine::set_accept_invalid_certs(self, accept);
+    }
+
     fn exchange(
         &self,
         request: WireRequest,
@@ -688,7 +731,7 @@ impl Transport for HttpEngine {
                 return Err(timed_out(budget.timeout_kind(TimeoutKind::Global)));
             }
             let host = wire_url.host_str().unwrap_or_default().to_owned();
-            let proxied = self.proxied.route(&wire_url);
+            let proxied = self.tls().proxied.route(&wire_url);
             // https://wicg.github.io/private-network-access/#integration-with-fetch
             let required = if proxied.is_some() {
                 AddressSpace::Local
@@ -720,7 +763,13 @@ impl Transport for HttpEngine {
                 };
                 let response = match proxied {
                     Some(proxied) => proxied.request(request).await,
-                    None => self.clients.for_space(required).request(request).await,
+                    None => {
+                        self.tls()
+                            .clients
+                            .for_space(required)
+                            .request(request)
+                            .await
+                    }
                 }?;
                 gate.mark_established(response.version());
                 let slot = slot.filter(|_| !gate.is_multiplexed());

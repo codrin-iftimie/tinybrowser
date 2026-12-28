@@ -418,6 +418,11 @@ enum Command {
         headers: Vec<(String, String)>,
         reply: ReplySender<()>,
     },
+    // https://chromedevtools.github.io/devtools-protocol/tot/Security/#method-setIgnoreCertificateErrors
+    SetIgnoreCertificateErrors {
+        ignore: bool,
+        reply: ReplySender<()>,
+    },
     Viewport {
         reply: ReplySender<renderer::Viewport>,
     },
@@ -1275,6 +1280,12 @@ impl TabHandle {
     // https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-setExtraHTTPHeaders
     pub async fn set_extra_headers(&self, headers: Vec<(String, String)>) -> Result<(), TabError> {
         self.ask(|reply| Command::SetExtraHeaders { headers, reply })
+            .await
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Security/#method-setIgnoreCertificateErrors
+    pub async fn set_ignore_certificate_errors(&self, ignore: bool) -> Result<(), TabError> {
+        self.ask(|reply| Command::SetIgnoreCertificateErrors { ignore, reply })
             .await
     }
 
@@ -5018,7 +5029,7 @@ impl Command {
             },
             Execute, AddInitScript, InstallContextScript,
             ReleaseHeldBindings, AddBinding, RemoveInitScript, SetViewport, Identity,
-            SetExtraHeaders, Viewport, ContentSize, ScheduleState, ReseedRandom,
+            SetExtraHeaders, SetIgnoreCertificateErrors, Viewport, ContentSize, ScheduleState, ReseedRandom,
             Screenshot, Render,
             DocumentGeneration, RunUntilLoadTimeout, RunUntilJsValue, AdoptRenderer
         )
@@ -5085,6 +5096,10 @@ impl Command {
             Command::Identity { reply } => answer(reply, Ok(tab.network.identity())),
             Command::SetExtraHeaders { headers, reply } => {
                 answer(reply, set_extra_headers(tab, &headers));
+            }
+            Command::SetIgnoreCertificateErrors { ignore, reply } => {
+                tab.network.set_accept_insecure_certs(ignore);
+                answer(reply, Ok(()));
             }
             Command::Viewport { reply } => answer(reply, Ok(tab.viewport)),
             Command::ContentSize { frame, reply } => serve_content_size(tab, frame, reply).await,

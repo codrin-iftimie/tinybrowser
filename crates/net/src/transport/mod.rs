@@ -131,6 +131,9 @@ impl std::fmt::Debug for WireResponse {
 
 // https://fetch.spec.whatwg.org/#concept-http-network-fetch
 pub trait Transport: Send + Sync + 'static {
+    // https://chromedevtools.github.io/devtools-protocol/tot/Security/#method-setIgnoreCertificateErrors — a transport that cannot relax its certificate check keeps it
+    fn set_accept_invalid_certs(&self, _accept: bool) {}
+
     fn exchange(
         &self,
         request: WireRequest,

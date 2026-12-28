@@ -20,6 +20,7 @@ mod network;
 mod overlay;
 mod page;
 pub(super) mod runtime;
+mod security;
 mod storage;
 mod target;
 mod tracing;
@@ -50,6 +51,7 @@ impl PageSession {
             protocol::Command::Log(command) => log::execute(&command),
             protocol::Command::Network(command) => self.network(command).await,
             protocol::Command::Overlay(command) => overlay::execute(&command),
+            protocol::Command::Security(command) => security::execute(command, tab).await,
             protocol::Command::Storage(command) => {
                 storage::execute(command, browser, &Target::Page(tab.clone())).await
             }
@@ -105,6 +107,7 @@ impl BrowserTarget {
             | protocol::Command::Inspector(_)
             | protocol::Command::Page(_)
             | protocol::Command::Runtime(_)
+            | protocol::Command::Security(_)
             | protocol::Command::Tracing(_) => Err(DispatchError::MethodNotFound),
         };
         outcome.map(BrowserReply::Immediate)

@@ -9009,6 +9009,31 @@ pub mod runtime {
 
 #[rustfmt::skip]
 pub mod security {
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/Security/#method-setIgnoreCertificateErrors>
+    #[derive(Clone)]
+    pub struct SetIgnoreCertificateErrorsParams {
+        pub ignore: bool,
+    }
+
+    impl crate::FromValue for SetIgnoreCertificateErrorsParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                ignore: crate::req_parse(map, "ignore")?,
+            })
+        }
+    }
+
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/Security/#method-setIgnoreCertificateErrors>
+    #[derive(Clone)]
+    pub struct SetIgnoreCertificateErrorsResult {}
+
+    impl crate::ToValue for SetIgnoreCertificateErrorsResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Security/#type-MixedContentType>
     #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum MixedContentType {
@@ -9058,6 +9083,28 @@ pub mod security {
     impl crate::ToValue for CertificateId {
         fn to_value(&self) -> serde_json::Value {
             self.0.to_value()
+        }
+    }
+
+    use super::{CommandError, params_of};
+
+    #[derive(Clone)]
+    pub enum Command {
+        /// <https://chromedevtools.github.io/devtools-protocol/tot/Security/#method-setIgnoreCertificateErrors>
+        SetIgnoreCertificateErrors(SetIgnoreCertificateErrorsParams),
+    }
+
+    impl Command {
+        pub(super) fn parse(
+            name: &str,
+            params: Option<&serde_json::Value>,
+        ) -> Result<Self, CommandError> {
+            match name {
+                "setIgnoreCertificateErrors" => {
+                    params_of(params).map(Self::SetIgnoreCertificateErrors)
+                }
+                _ => Err(CommandError::MethodNotFound),
+            }
         }
     }
 }
@@ -9956,6 +10003,7 @@ pub enum Command {
     Overlay(overlay::Command),
     Page(page::Command),
     Runtime(runtime::Command),
+    Security(security::Command),
     Storage(storage::Command),
     Target(target::Command),
     Tracing(tracing::Command),
@@ -9987,6 +10035,7 @@ impl Command {
             Some(("Overlay", name)) => overlay::Command::parse(name, params).map(Self::Overlay),
             Some(("Page", name)) => page::Command::parse(name, params).map(Self::Page),
             Some(("Runtime", name)) => runtime::Command::parse(name, params).map(Self::Runtime),
+            Some(("Security", name)) => security::Command::parse(name, params).map(Self::Security),
             Some(("Storage", name)) => storage::Command::parse(name, params).map(Self::Storage),
             Some(("Target", name)) => target::Command::parse(name, params).map(Self::Target),
             Some(("Tracing", name)) => tracing::Command::parse(name, params).map(Self::Tracing),
@@ -10568,6 +10617,11 @@ impl Method for runtime::RunIfWaitingForDebuggerParams {
 impl Method for runtime::RunScriptParams {
     const NAME: &'static str = "Runtime.runScript";
     type Result = runtime::RunScriptResult;
+}
+
+impl Method for security::SetIgnoreCertificateErrorsParams {
+    const NAME: &'static str = "Security.setIgnoreCertificateErrors";
+    type Result = security::SetIgnoreCertificateErrorsResult;
 }
 
 impl Method for storage::ClearCookiesParams {

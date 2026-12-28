@@ -1010,6 +1010,11 @@ impl TabNetworkHandle {
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-setExtraHTTPHeaders
+    // https://chromedevtools.github.io/devtools-protocol/tot/Security/#method-setIgnoreCertificateErrors — the knob sits on the user context's transport, so every page of that context follows it
+    pub(crate) fn set_accept_insecure_certs(&self, accept: bool) {
+        self.dialer.agent().set_accept_invalid_certs(accept);
+    }
+
     pub(crate) fn set_extra_headers(
         &self,
         headers: &[(String, String)],
