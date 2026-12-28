@@ -527,6 +527,11 @@ import { __tbIsReadableStream } from './stream_data.js';
               return;
             }
             if (response.status === 0) {
+              // https://fetch.spec.whatwg.org/#concept-filtered-response-opaque — a worker's `fetch(request)` of a cross-origin no-cors resource is an opaque response with no readable body, so the client's own dial fetches it.
+              if (response.type === 'opaque') {
+                fetchUnanswered(eventId, 'opaque');
+                return;
+              }
               fetchFailed(eventId);
               return;
             }
