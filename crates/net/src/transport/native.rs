@@ -1017,7 +1017,7 @@ mod tests {
         let ws = super::Url::parse("ws://origin.test/socket").expect("ws");
         assert!(
             matches!(
-                engine.proxied.route(&ws),
+                engine.tls().proxied.route(&ws),
                 Some(super::ProxiedClient::Tunnel(_))
             ),
             "ws:// must select the http proxy over socks"
@@ -1025,7 +1025,7 @@ mod tests {
         let http = super::Url::parse("http://origin.test/page").expect("http");
         assert!(
             matches!(
-                engine.proxied.route(&http),
+                engine.tls().proxied.route(&http),
                 Some(super::ProxiedClient::Tunnel(_))
             ),
             "http:// must prefer the http proxy over socks"
@@ -1033,7 +1033,7 @@ mod tests {
         let https = super::Url::parse("https://origin.test/page").expect("https");
         assert!(
             matches!(
-                engine.proxied.route(&https),
+                engine.tls().proxied.route(&https),
                 Some(super::ProxiedClient::Socks5(_))
             ),
             "https:// falls back to socks when no https proxy is set"
