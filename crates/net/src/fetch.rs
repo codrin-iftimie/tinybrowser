@@ -9,7 +9,8 @@ use url::Url;
 
 use crate::cors::CrossOrigin;
 
-pub const MAX_RESPONSE_BODY_BYTES: usize = 8 * 1024 * 1024;
+// A dev server serves one module per dependency, so a single response can hold a whole bundled icon set (Vite's @phosphor-icons React dep is ~38 MB).
+pub const MAX_RESPONSE_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct FrameId(u64);

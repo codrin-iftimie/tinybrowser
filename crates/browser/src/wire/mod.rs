@@ -1,11 +1,12 @@
 pub const MAX_BODY_CHUNK_BYTES: usize = 256 * 1024;
 
-pub const MAX_CONTROL_BYTES: usize = 16 * 1024 * 1024;
+// A buffered response travels inside one control frame (a module script is the whole body in one dial reply), and a dev server serves one module per dependency: Vite's @phosphor-icons React dep is ~38 MB.
+pub const MAX_CONTROL_BYTES: usize = 128 * 1024 * 1024;
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — UA-defined: a batched events message keeps this margin below the control frame cap for its envelope (assignment, generation, and the list length that postcard encodes ahead of the events).
 const MAX_EVENT_BATCH_OVERHEAD_BYTES: usize = 4 * 1024;
 
-const MAX_EVENT_BATCH_BYTES: usize = MAX_CONTROL_BYTES - MAX_EVENT_BATCH_OVERHEAD_BYTES;
+const MAX_EVENT_BATCH_BYTES: usize = 16 * 1024 * 1024 - MAX_EVENT_BATCH_OVERHEAD_BYTES;
 
 pub mod command;
 pub mod payload;
