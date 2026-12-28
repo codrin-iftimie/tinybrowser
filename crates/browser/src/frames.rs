@@ -335,6 +335,7 @@ impl FrameTree {
         parent: FrameId,
         reported: SandboxFlags,
         host: RendererAssignmentId,
+        name: Option<ContextName>,
     ) -> bool {
         if frame == FrameId::MAIN || self.children.contains_key(&frame) {
             return false;
@@ -357,7 +358,7 @@ impl FrameTree {
                 origin: None,
                 site: None,
                 url: "about:blank".to_owned(),
-                name: None,
+                name,
                 order,
                 space: None,
                 host: Some(host),
@@ -619,7 +620,7 @@ mod tests {
         );
 
         let child = FrameId::new(4);
-        assert!(tree.register(child, FrameId::MAIN, SandboxFlags::empty(), first,));
+        assert!(tree.register(child, FrameId::MAIN, SandboxFlags::empty(), first, None));
         assert!(tree.hosts_frame(first, child));
         assert!(
             !tree.hosts_frame(second, child),

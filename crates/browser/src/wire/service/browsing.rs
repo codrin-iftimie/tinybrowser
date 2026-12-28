@@ -39,6 +39,8 @@ pub struct FrameCreated {
     pub frame: FrameId,
     pub parent: FrameId,
     pub sandbox: renderer::SandboxFlags,
+    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-name — the iframe's name attribute, which Playwright's page.frame(name) reads
+    pub name: Option<renderer::ContextName>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

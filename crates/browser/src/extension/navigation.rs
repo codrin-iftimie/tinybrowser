@@ -93,7 +93,9 @@ impl NavigationState {
                 );
                 Vec::new()
             }
-            TabEvent::FrameNavigated { frame, parent, url } => {
+            TabEvent::FrameNavigated {
+                frame, parent, url, ..
+            } => {
                 let parent_document_id = self.parent_document(tab, *parent);
                 let existing = self.tabs.get(&tab).and_then(|frames| {
                     frames.frames.get(frame).map(|document| {

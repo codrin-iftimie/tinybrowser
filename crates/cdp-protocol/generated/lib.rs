@@ -1562,6 +1562,37 @@ pub mod dom {
         }
     }
 
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-getFrameOwner>
+    #[derive(Clone)]
+    pub struct GetFrameOwnerParams {
+        pub frame_id: super::page::FrameId,
+    }
+
+    impl crate::FromValue for GetFrameOwnerParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                frame_id: crate::req_parse(map, "frameId")?,
+            })
+        }
+    }
+
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-getFrameOwner>
+    #[derive(Clone)]
+    pub struct GetFrameOwnerResult {
+        pub backend_node_id: BackendNodeId,
+        pub node_id: Option<NodeId>,
+    }
+
+    impl crate::ToValue for GetFrameOwnerResult {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "backendNodeId", &self.backend_node_id);
+            crate::put_opt(&mut map, "nodeId", self.node_id.as_ref());
+            serde_json::Value::Object(map)
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-getNodeForLocation>
     #[derive(Clone)]
     pub struct GetNodeForLocationParams {
@@ -1978,6 +2009,8 @@ pub mod dom {
         GetContentQuads(GetContentQuadsParams),
         /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-getDocument>
         GetDocument(GetDocumentParams),
+        /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-getFrameOwner>
+        GetFrameOwner(GetFrameOwnerParams),
         /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-getNodeForLocation>
         GetNodeForLocation(GetNodeForLocationParams),
         /// <https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-getOuterHTML>
@@ -2016,6 +2049,7 @@ pub mod dom {
                 "getBoxModel" => params_of(params).map(Self::GetBoxModel),
                 "getContentQuads" => params_of(params).map(Self::GetContentQuads),
                 "getDocument" => params_of(params).map(Self::GetDocument),
+                "getFrameOwner" => params_of(params).map(Self::GetFrameOwner),
                 "getNodeForLocation" => params_of(params).map(Self::GetNodeForLocation),
                 "getOuterHTML" => params_of(params).map(Self::GetOuterHtml),
                 "querySelector" => params_of(params).map(Self::QuerySelector),
@@ -10049,6 +10083,11 @@ impl Method for dom::GetContentQuadsParams {
 impl Method for dom::GetDocumentParams {
     const NAME: &'static str = "DOM.getDocument";
     type Result = dom::GetDocumentResult;
+}
+
+impl Method for dom::GetFrameOwnerParams {
+    const NAME: &'static str = "DOM.getFrameOwner";
+    type Result = dom::GetFrameOwnerResult;
 }
 
 impl Method for dom::GetNodeForLocationParams {

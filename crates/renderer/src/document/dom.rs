@@ -235,6 +235,7 @@ impl Document {
             DomRequest::ResolveNode { node, world } => self.dom_resolve(*node, world.as_deref()),
             DomRequest::ResolveObject { object_id } => self.dom_resolve_object(object_id),
             DomRequest::GetNodeForLocation { x, y } => Ok(self.dom_node_for_location(*x, *y)),
+            DomRequest::GetFrameOwner { frame } => Ok(self.dom_frame_owner(*frame)),
             DomRequest::GetBoxModel { node } => Ok(self.dom_box_model(*node)),
             DomRequest::GetContentQuads { node } => Ok(self.dom_content_quads(*node)),
             DomRequest::ScrollIntoViewIfNeeded { node } => {
@@ -366,9 +367,14 @@ impl Document {
         let node = self.target_node(remote)?;
         let id = self.remote_id(node);
         let world = self.world.borrow();
+        let frame_id = node_frame(&world, node);
         world
             .with_document(node, |parsed| describe_node(parsed, node, id))
             .flatten()
+            .map(|described| DomNode {
+                frame_id,
+                ..described
+            })
     }
 
     fn dom_outer_html(&self, remote: u64) -> Result<DomReply, TabError> {
@@ -495,6 +501,14 @@ impl Document {
         Ok(DomReply::NodeId {
             node_id: node.map_or(0, |node| self.remote_id(node)),
         })
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-getFrameOwner
+    fn dom_frame_owner(&self, frame: crate::protocol::FrameId) -> DomReply {
+        let owner = self.world.borrow().container_for_frame(frame);
+        DomReply::NodeId {
+            node_id: owner.map_or(0, |node| self.remote_id(node)),
+        }
     }
 
     fn dom_node_for_location(&self, x: f64, y: f64) -> DomReply {
@@ -1086,7 +1100,13 @@ fn dom_node(
         document_url,
         base_url,
         compatibility_mode: document_compatibility_mode,
+        frame_id: node_frame(world, node),
     })
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/DOM/#type-Node — an iframe names the frame it owns; any other node names the frame whose document holds it
+fn node_frame(world: &World, node: NodeId) -> Option<crate::protocol::FrameId> {
+    world.frame_for_container(node).or_else(|| world.frame())
 }
 
 fn describe_node(
@@ -1121,6 +1141,7 @@ fn describe_node(
         document_url: None,
         base_url: None,
         compatibility_mode: None,
+        frame_id: None,
     })
 }
 

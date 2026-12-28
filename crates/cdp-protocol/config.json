@@ -18,6 +18,7 @@
     "DOM.getBoxModel",
     "DOM.getContentQuads",
     "DOM.getDocument",
+    "DOM.getFrameOwner",
     "DOM.getNodeForLocation",
     "DOM.getOuterHTML",
     "DOM.querySelector",

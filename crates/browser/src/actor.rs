@@ -200,6 +200,8 @@ pub enum TabEvent {
         frame: FrameId,
         parent: FrameId,
         url: String,
+        // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-name — the frame's window name, which Playwright's Page.frame(name) reads from this event
+        name: Option<renderer::ContextName>,
     },
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-frameDetached
     FrameDetached {
@@ -4148,10 +4150,17 @@ impl Tab {
                 .tabs
                 .frame_parent(self.id, frame)
                 .unwrap_or(FrameId::MAIN);
+            let name = self
+                .tabs
+                .frame_snapshot(self.id)
+                .into_iter()
+                .find(|info| info.id == frame)
+                .and_then(|info| info.name);
             self.record_event(TabEvent::FrameNavigated {
                 frame,
                 parent,
                 url: url_str,
+                name,
             })
             .await;
             return;
@@ -6062,6 +6071,7 @@ mod tests {
                     FrameId::MAIN,
                     SandboxFlags::parse(sandbox),
                     host,
+                    None,
                 )
                 .expect("a fixture tab registers frames")
             );
@@ -6131,7 +6141,7 @@ mod tests {
         let host = crate::wire::RendererAssignmentId::new(1);
         let child = FrameId::new(2);
         assert!(
-            tabs.register_frame(tab, child, FrameId::MAIN, SandboxFlags::empty(), host,)
+            tabs.register_frame(tab, child, FrameId::MAIN, SandboxFlags::empty(), host, None)
                 .expect("a fixture tab registers frames")
         );
         let committed = Url::parse("http://127.0.0.1/frame.html").expect("frame url");

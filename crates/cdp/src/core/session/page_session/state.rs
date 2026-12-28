@@ -94,7 +94,7 @@ pub(in crate::core::session) struct PageState {
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-executionContextCreated — a content-script world reports its frame's document origin, so the session remembers the last committed URL of every frame.
     pub(super) frame_urls: HashMap<FrameId, String>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#type-Frame — a frame inherits its secure context from every ancestor
-    pub(super) frame_parents: HashMap<FrameId, FrameId>,
+    pub(in crate::core::session) frame_parents: HashMap<FrameId, FrameId>,
     pub(in crate::core::session) omit_background: bool,
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-startScreencast
     pub(in crate::core::session) screencast: Option<Screencast>,
@@ -489,8 +489,13 @@ impl PageState {
     fn handle_frame_or_script_event(&mut self, event: TabEvent, timestamp: f64) {
         match event {
             TabEvent::FrameAttached { frame, parent, .. } => self.frame_attached(frame, parent),
-            TabEvent::FrameNavigated { frame, parent, url } => {
-                self.frame_navigated(frame, parent, &url);
+            TabEvent::FrameNavigated {
+                frame,
+                parent,
+                url,
+                name,
+            } => {
+                self.frame_navigated(frame, parent, &url, name.as_ref());
             }
             TabEvent::FrameDetached {
                 frame, descendants, ..

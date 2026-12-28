@@ -538,11 +538,18 @@ impl BrowsingContextHost for HostServices {
         )
     }
 
-    fn frame_created(&self, frame: FrameId, parent: FrameId, sandbox: renderer::SandboxFlags) {
+    fn frame_created(
+        &self,
+        frame: FrameId,
+        parent: FrameId,
+        sandbox: renderer::SandboxFlags,
+        name: Option<renderer::ContextName>,
+    ) {
         self.send(browsing::FrameCreated {
             frame,
             parent,
             sandbox,
+            name,
         });
     }
 

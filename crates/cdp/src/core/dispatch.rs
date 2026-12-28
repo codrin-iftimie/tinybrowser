@@ -320,6 +320,12 @@ pub(crate) fn isolated_world_of_handle(object_id: &str) -> Option<&str> {
     (!world.is_empty()).then_some(world)
 }
 
+// https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#type-RemoteObjectId — the frame whose world minted the handle: the renderer's scoped_handle appends @f<frame id>
+pub(crate) fn frame_of_handle(object_id: &str) -> Option<FrameId> {
+    let (_, frame) = object_id.rsplit_once("@f")?;
+    frame.parse().ok().map(FrameId::new)
+}
+
 pub(crate) async fn dom_request(
     tab: &TabHandle,
     request: DomRequest,

@@ -12,8 +12,8 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use crate::core::dispatch::{
-    DispatchError, DispatchResult, evaluation_reply, immediate, isolated_world_of_handle,
-    json_string, reply,
+    DispatchError, DispatchResult, evaluation_reply, frame_of_handle, immediate,
+    isolated_world_of_handle, json_string, reply,
 };
 use crate::core::session::PageSession;
 
@@ -111,7 +111,13 @@ impl PageSession {
                     "__ARGS__",
                     &json!({"objectId": params.object_id.0}).to_string(),
                 );
-                execute_in(tab, isolated_world_of_handle(&params.object_id.0), &script).await?;
+                execute_in(
+                    tab,
+                    frame_of_handle(&params.object_id.0).unwrap_or(FrameId::MAIN),
+                    isolated_world_of_handle(&params.object_id.0),
+                    &script,
+                )
+                .await?;
                 immediate::<cdp::ReleaseObjectParams>(cdp::ReleaseObjectResult {})
             }
             // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-releaseObjectGroup
@@ -120,7 +126,7 @@ impl PageSession {
                     "__ARGS__",
                     &json!({"objectGroup": params.object_group}).to_string(),
                 );
-                execute_in(tab, None, &script).await?;
+                execute_in(tab, FrameId::MAIN, None, &script).await?;
                 immediate::<cdp::ReleaseObjectGroupParams>(cdp::ReleaseObjectGroupResult {})
             }
         }
@@ -191,9 +197,11 @@ impl PageSession {
         let tab = &self.tab;
         let (frame, context_world) = {
             let mut state = self.state();
-            let resolved = state.contexts.resolve(options.context);
-            state.begin_evaluation(resolved.0);
-            resolved
+            let (frame, world) = state.contexts.resolve(options.context);
+            // A handle from a child frame's world is evaluated there, not in the main frame's.
+            let frame = source.frame().unwrap_or(frame);
+            state.begin_evaluation(frame);
+            (frame, world)
         };
         let await_timeout = match options.timeout.filter(|millis| *millis > 0.0) {
             Some(millis) => Duration::try_from_secs_f64(millis / 1000.0)
@@ -314,6 +322,15 @@ impl RuntimeSource {
                 .as_deref()
                 .and_then(isolated_world_of_handle)
                 .map(str::to_owned),
+        }
+    }
+
+    fn frame(&self) -> Option<FrameId> {
+        match self {
+            Self::Evaluate { .. } => None,
+            Self::CallFunctionOn { object_id, .. } => {
+                object_id.as_deref().and_then(frame_of_handle)
+            }
         }
     }
 
@@ -651,6 +668,7 @@ async fn cancel_evaluation(tab: &TabHandle, frame: FrameId, id: &str) {
 
 async fn execute_in(
     tab: &TabHandle,
+    frame: FrameId,
     world: Option<&str>,
     script: &str,
 ) -> Result<RemoteValue, DispatchError> {
@@ -662,7 +680,7 @@ async fn execute_in(
         None => browser::ScriptSource::BrowserStrict(script),
     };
     tab.execute_script(ExecuteScriptOptions {
-        target: ExecutionTarget::MAIN,
+        target: ExecutionTarget::Frame(frame),
         source,
         timeout: None,
     })
@@ -679,7 +697,13 @@ async fn properties(
         return Err(DispatchError::InvalidParams("objectId".to_owned()));
     }
     let script = get_properties_script(params);
-    let value = execute_in(tab, isolated_world_of_handle(&params.object_id.0), &script).await?;
+    let value = execute_in(
+        tab,
+        frame_of_handle(&params.object_id.0).unwrap_or(FrameId::MAIN),
+        isolated_world_of_handle(&params.object_id.0),
+        &script,
+    )
+    .await?;
     let RemoteValue::String(text) = value else {
         return Err(DispatchError::BadHelperReply("browser"));
     };

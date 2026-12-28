@@ -1531,6 +1531,10 @@ pub enum DomRequest {
         x: f64,
         y: f64,
     },
+    // https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-getFrameOwner
+    GetFrameOwner {
+        frame: FrameId,
+    },
     GetBoxModel {
         node: u64,
     },
@@ -1579,6 +1583,8 @@ pub struct DomNode {
     pub document_url: Option<String>,
     pub base_url: Option<String>,
     pub compatibility_mode: Option<String>,
+    // https://chromedevtools.github.io/devtools-protocol/tot/DOM/#type-Node — frameId: the child frame an iframe owns, otherwise the frame of the node's own document.
+    pub frame_id: Option<FrameId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -2262,7 +2268,13 @@ pub trait BrowsingContextHost: Send + Sync + 'static {
     fn for_assignment(&self, assignment: u64) -> Option<std::sync::Arc<dyn BrowserServices>>;
 
     // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-creation-sandboxing-flags
-    fn frame_created(&self, frame: FrameId, parent: FrameId, sandbox: SandboxFlags);
+    fn frame_created(
+        &self,
+        frame: FrameId,
+        parent: FrameId,
+        sandbox: SandboxFlags,
+        name: Option<ContextName>,
+    );
 
     fn frame_destroyed(&self, frame: FrameId);
 
@@ -2320,7 +2332,14 @@ impl BrowsingContextHost for NoBrowsingContextHost {
     }
 
     // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-creation-sandboxing-flags
-    fn frame_created(&self, _frame: FrameId, _parent: FrameId, _sandbox: SandboxFlags) {}
+    fn frame_created(
+        &self,
+        _frame: FrameId,
+        _parent: FrameId,
+        _sandbox: SandboxFlags,
+        _name: Option<ContextName>,
+    ) {
+    }
 
     fn frame_destroyed(&self, _frame: FrameId) {}
 

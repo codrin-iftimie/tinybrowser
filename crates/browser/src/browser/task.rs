@@ -765,10 +765,11 @@ impl TabRegistry {
         parent: renderer::FrameId,
         reported: renderer::SandboxFlags,
         host: crate::wire::RendererAssignmentId,
+        name: Option<renderer::ContextName>,
     ) -> Result<bool, RegistryError> {
         Ok(record_mut(&mut self.lock(), tab)?
             .frames
-            .register(frame, parent, reported, host))
+            .register(frame, parent, reported, host, name))
     }
 
     // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks — an adopted renderer inherits the host of the blank document it already runs.
@@ -1828,7 +1829,7 @@ mod tests {
         parent: renderer::FrameId,
         sandbox: renderer::SandboxFlags,
     ) -> bool {
-        tabs.register_frame(tab, frame, parent, sandbox, host())
+        tabs.register_frame(tab, frame, parent, sandbox, host(), None)
             .expect("a fixture tab registers frames")
     }
 

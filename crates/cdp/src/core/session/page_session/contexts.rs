@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicI64, Ordering};
 
-use browser::{FrameId, FrameInfo};
+use browser::{ContextName, FrameId, FrameInfo};
 use cdp_protocol as protocol;
 use cdp_protocol::runtime::ExecutionContextId;
 use serde_json::{Value, json};
@@ -19,20 +19,14 @@ pub(in crate::core::session) struct ExecutionContexts {
     isolated: HashMap<ExecutionContextId, (FrameId, String)>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-createIsolatedWorld — a named world is recreated for every document its frame loads.
     isolated_worlds: HashMap<FrameId, Vec<String>>,
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-addScriptToEvaluateOnNewDocument — a world an init script names exists in every frame's document, not only in the frame that named it.
+    init_worlds: Vec<String>,
 }
 
 impl ExecutionContexts {
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-consoleAPICalled
     pub(super) fn main(&self) -> Option<ExecutionContextId> {
         self.frames.get(&FrameId::MAIN).copied()
-    }
-
-    // https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-resolveNode
-    pub(in crate::core::session) fn isolated_world(
-        &self,
-        context: ExecutionContextId,
-    ) -> Option<String> {
-        self.isolated.get(&context).map(|(_, name)| name.clone())
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-evaluate — contextId
@@ -115,6 +109,13 @@ impl PageState {
         id
     }
 
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-addScriptToEvaluateOnNewDocument — shortcut: the world exists for every frame, the script's own source still runs in the main world; install it per world when an init script in a named world has to run.
+    pub(in crate::core::session) fn install_init_world(&mut self, name: String) {
+        if !name.is_empty() && !self.contexts.init_worlds.contains(&name) {
+            self.contexts.init_worlds.push(name);
+        }
+    }
+
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-executionContextsCleared
     pub(super) fn replace_all_contexts(&mut self, url: &str) {
         self.push_event(&protocol::runtime::ExecutionContextsClearedEvent {});
@@ -133,13 +134,18 @@ impl PageState {
         let id = next_context_id();
         self.contexts.frames.insert(frame, id);
         self.push_context_created(id, frame, true, String::new(), url_security_origin(url));
-        let worlds = self
+        let mut named = self
             .contexts
             .isolated_worlds
             .get(&frame)
             .cloned()
             .unwrap_or_default();
-        for world in worlds {
+        for world in &self.contexts.init_worlds {
+            if !named.contains(world) {
+                named.push(world.clone());
+            }
+        }
+        for world in named {
             self.create_world_context(frame, world, url);
         }
         // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#work-in-isolated-worlds — every extension world the document hosts has its own execution context.
@@ -210,16 +216,24 @@ impl PageState {
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-frameNavigated
-    pub(super) fn frame_navigated(&mut self, frame: FrameId, parent: FrameId, url: &str) {
+    pub(super) fn frame_navigated(
+        &mut self,
+        frame: FrameId,
+        parent: FrameId,
+        url: &str,
+        name: Option<&ContextName>,
+    ) {
         self.frame_parents.insert(frame, parent);
+        let mut described = frame_object(
+            &self.protocol_frame_id(frame).0,
+            Some(&self.protocol_frame_id(parent).0),
+            "",
+            url,
+            secure_context_type(url, self.has_insecure_ancestor(frame)),
+        );
+        described.name = name.map(|name| name.as_str().to_owned());
         self.push_event(&protocol::page::FrameNavigatedEvent {
-            frame: frame_object(
-                &self.protocol_frame_id(frame).0,
-                Some(&self.protocol_frame_id(parent).0),
-                "",
-                url,
-                secure_context_type(url, self.has_insecure_ancestor(frame)),
-            ),
+            frame: described,
             r#type: protocol::page::NavigationType::Navigation,
         });
         self.report_frame_contexts(frame, url);

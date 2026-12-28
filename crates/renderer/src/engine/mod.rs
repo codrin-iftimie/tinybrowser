@@ -960,7 +960,13 @@ impl Engine {
                     .map_or_else(crate::protocol::SandboxFlags::default, |document| {
                         crate::document::sandboxing_flags(&document.world(), container)
                     });
-                self.runtime.services.frame_created(frame, parent, sandbox);
+                let name = {
+                    let shared = self.runtime.shared.lock();
+                    crate::protocol::ContextName::parse(shared.tree.name(frame))
+                };
+                self.runtime
+                    .services
+                    .frame_created(frame, parent, sandbox, name);
                 self.frames.insert(frame, document);
                 self.seed_frame_history(frame);
                 // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#attr-iframe-srcdoc

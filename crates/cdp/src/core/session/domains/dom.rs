@@ -1,14 +1,15 @@
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 
-use browser::{DomNode, DomReply, DomRequest, FrameId, RemoteValue, TabHandle};
+use browser::{DomNode, DomReply, DomRequest, FrameId, RemoteValue, TabHandle, TabId};
 use cdp_protocol::dom as cdp;
 use cdp_protocol::page::FrameId as ProtocolFrameId;
 use cdp_protocol::runtime::{RemoteObject, RemoteObjectId, RemoteObjectSubtype, RemoteObjectType};
 
 use crate::core::dispatch::{
-    DispatchError, Outcome, cdp_frame_id, dom_request, engine_id, json_string, protocol_integer,
-    reply,
+    DispatchError, Outcome, cdp_frame_id, dom_request, engine_id, frame_of_handle, json_string,
+    protocol_integer, reply, requested_frame,
 };
 use crate::core::session::PageSession;
 use crate::core::{FileReadError, FileReader};
@@ -53,24 +54,54 @@ impl PageSession {
                 reply::<cdp::GetAttributesParams>(attributes(tab, &node).await?)
             }
             cdp::Command::ResolveNode(params) => {
-                let world = params
-                    .execution_context_id
-                    .and_then(|context| self.state().contexts.isolated_world(context));
-                let node = NodeTarget::new(params.node_id, params.backend_node_id, None)?;
+                let (frame, world) = match params.execution_context_id {
+                    Some(context) => self.state().contexts.resolve(Some(context)),
+                    None => (FrameId::MAIN, None),
+                };
+                let mut node = NodeTarget::new(params.node_id, params.backend_node_id, None)?;
+                node.frame = frame;
                 reply::<cdp::ResolveNodeParams>(resolve_node(tab, &node, world).await?)
             }
             cdp::Command::GetNodeForLocation(params) => {
                 reply::<cdp::GetNodeForLocationParams>(node_for_location(tab, &params).await?)
             }
+            cdp::Command::GetFrameOwner(params) => {
+                let frame = requested_frame(tab, Some(&params.frame_id.0))?;
+                let parent = self
+                    .state()
+                    .frame_parents
+                    .get(&frame)
+                    .copied()
+                    .ok_or_else(|| {
+                        DispatchError::Failed("Frame with the given id was not found".into())
+                    })?;
+                let owner = tab
+                    .dom(parent, DomRequest::GetFrameOwner { frame })
+                    .await
+                    .map_err(|error| DispatchError::Failed(error.to_string()))?;
+                let DomReply::NodeId { node_id } = owner else {
+                    return Err(DispatchError::BadHelperReply("DOM.getFrameOwner"));
+                };
+                if node_id == 0 {
+                    return Err(missing_node());
+                }
+                let id = protocol_integer(node_id)?;
+                reply::<cdp::GetFrameOwnerParams>(cdp::GetFrameOwnerResult {
+                    backend_node_id: cdp::BackendNodeId(id),
+                    node_id: None,
+                })
+            }
             cdp::Command::GetBoxModel(params) => {
+                let parents = self.state().frame_parents.clone();
                 let node =
                     NodeTarget::new(params.node_id, params.backend_node_id, params.object_id)?;
-                reply::<cdp::GetBoxModelParams>(box_model(tab, &node).await?)
+                reply::<cdp::GetBoxModelParams>(box_model(tab, &parents, &node).await?)
             }
             cdp::Command::GetContentQuads(params) => {
+                let parents = self.state().frame_parents.clone();
                 let node =
                     NodeTarget::new(params.node_id, params.backend_node_id, params.object_id)?;
-                reply::<cdp::GetContentQuadsParams>(content_quads(tab, &node).await?)
+                reply::<cdp::GetContentQuadsParams>(content_quads(tab, &parents, &node).await?)
             }
             cdp::Command::ScrollIntoViewIfNeeded(params) => {
                 let node =
@@ -125,6 +156,8 @@ struct NodeTarget {
     node: Option<u64>,
     backend: Option<u64>,
     object: Option<String>,
+    // Node ids are per document, so a node named by a child-frame handle lives in that frame.
+    frame: FrameId,
 }
 
 #[derive(Clone, Copy)]
@@ -145,8 +178,18 @@ impl NodeTarget {
             backend: backend
                 .map(|id| engine_id(id.0, "backendNodeId"))
                 .transpose()?,
+            frame: object
+                .as_ref()
+                .and_then(|id| frame_of_handle(&id.0))
+                .unwrap_or(FrameId::MAIN),
             object: object.map(|id| id.0),
         })
+    }
+
+    async fn dom(&self, tab: &TabHandle, request: DomRequest) -> Result<DomReply, DispatchError> {
+        tab.dom(self.frame, request)
+            .await
+            .map_err(|error| DispatchError::Failed(error.to_string()))
     }
 
     fn required(self) -> Result<Self, DispatchError> {
@@ -160,13 +203,14 @@ impl NodeTarget {
 
     async fn resolve(&self, tab: &TabHandle) -> Result<TargetNode, DispatchError> {
         if let Some(object_id) = &self.object {
-            let reply = dom_request(
-                tab,
-                DomRequest::ResolveObject {
-                    object_id: object_id.clone(),
-                },
-            )
-            .await?;
+            let reply = self
+                .dom(
+                    tab,
+                    DomRequest::ResolveObject {
+                        object_id: object_id.clone(),
+                    },
+                )
+                .await?;
             let DomReply::NodeId { node_id } = reply else {
                 return Err(DispatchError::BadHelperReply("DOM"));
             };
@@ -325,10 +369,13 @@ fn compatibility_mode(mode: &str) -> Result<cdp::CompatibilityMode, DispatchErro
     }
 }
 
-fn described_node(node: &DomNode) -> Result<cdp::Node, DispatchError> {
+fn described_node(node: &DomNode, tab: TabId) -> Result<cdp::Node, DispatchError> {
     let mut entry = node_base(node)?;
     if node.node_type == ELEMENT_NODE {
         entry.attributes = Some(node.attributes.clone());
+    }
+    if let Some(frame) = node.frame_id {
+        entry.frame_id = Some(ProtocolFrameId(cdp_frame_id(tab, frame)));
     }
     Ok(entry)
 }
@@ -385,7 +432,7 @@ async fn describe_node(
 ) -> Result<cdp::DescribeNodeResult, DispatchError> {
     let reply = target
         .with_inspector_node(tab, |node| {
-            dom_request(tab, DomRequest::DescribeNode { node })
+            target.dom(tab, DomRequest::DescribeNode { node })
         })
         .await?;
     let DomReply::Described { node } = reply else {
@@ -395,7 +442,7 @@ async fn describe_node(
         return Err(missing_node());
     };
     Ok(cdp::DescribeNodeResult {
-        node: described_node(node)?,
+        node: described_node(node, tab.id())?,
     })
 }
 
@@ -406,7 +453,7 @@ async fn outer_html(
 ) -> Result<cdp::GetOuterHtmlResult, DispatchError> {
     let reply = target
         .with_inspector_node(tab, |node| {
-            dom_request(tab, DomRequest::GetOuterHtml { node })
+            target.dom(tab, DomRequest::GetOuterHtml { node })
         })
         .await?;
     let DomReply::OuterHtml { outer_html } = reply else {
@@ -424,7 +471,7 @@ async fn attributes(
         .with(
             tab,
             || Err(missing_node()),
-            |node| dom_request(tab, DomRequest::GetAttributes { node }),
+            |node| target.dom(tab, DomRequest::GetAttributes { node }),
         )
         .await?;
     let DomReply::Attributes { attributes } = reply else {
@@ -463,7 +510,9 @@ async fn resolve_node(
                 })
             },
             |node| async move {
-                let reply = dom_request(tab, DomRequest::ResolveNode { node, world }).await?;
+                let reply = target
+                    .dom(tab, DomRequest::ResolveNode { node, world })
+                    .await?;
                 let DomReply::Resolved { object } = reply else {
                     return Err(DispatchError::BadHelperReply("DOM.resolveNode"));
                 };
@@ -516,6 +565,46 @@ async fn node_for_location(
     })
 }
 
+// https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-getBoxModel — a child frame's node reports geometry in the top document's viewport, as Chromium's DOM agent does, so every ancestor iframe's content box origin is added
+async fn frame_offset(
+    tab: &TabHandle,
+    parents: &HashMap<FrameId, FrameId>,
+    mut frame: FrameId,
+) -> Result<(f64, f64), DispatchError> {
+    let mut offset = (0.0, 0.0);
+    while let Some(parent) = parents.get(&frame).copied() {
+        let reply = tab
+            .dom(parent, DomRequest::GetFrameOwner { frame })
+            .await
+            .map_err(|error| DispatchError::Failed(error.to_string()))?;
+        let DomReply::NodeId { node_id } = reply else {
+            return Err(DispatchError::BadHelperReply("DOM.getFrameOwner"));
+        };
+        if node_id == 0 {
+            break;
+        }
+        let reply = tab
+            .dom(parent, DomRequest::GetBoxModel { node: node_id })
+            .await
+            .map_err(|error| DispatchError::Failed(error.to_string()))?;
+        let DomReply::BoxModel { model } = reply else {
+            return Err(DispatchError::BadHelperReply("DOM.getBoxModel"));
+        };
+        let Some(model) = model else {
+            break;
+        };
+        let content = model.content;
+        offset.0 += [content[0], content[2], content[4], content[6]]
+            .into_iter()
+            .fold(f64::INFINITY, f64::min);
+        offset.1 += [content[1], content[3], content[5], content[7]]
+            .into_iter()
+            .fold(f64::INFINITY, f64::min);
+        frame = parent;
+    }
+    Ok(offset)
+}
+
 fn box_model_unavailable() -> DispatchError {
     DispatchError::Failed("Could not compute box model.".into())
 }
@@ -523,23 +612,31 @@ fn box_model_unavailable() -> DispatchError {
 // https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-getBoxModel
 async fn box_model(
     tab: &TabHandle,
+    parents: &HashMap<FrameId, FrameId>,
     target: &NodeTarget,
 ) -> Result<cdp::GetBoxModelResult, DispatchError> {
     let reply = target
         .with_inspector_node(tab, |node| {
-            dom_request(tab, DomRequest::GetBoxModel { node })
+            target.dom(tab, DomRequest::GetBoxModel { node })
         })
         .await?;
     let DomReply::BoxModel { model } = reply else {
         return Err(DispatchError::BadHelperReply("DOM.getBoxModel"));
     };
     let model = model.ok_or_else(box_model_unavailable)?;
+    let (dx, dy) = frame_offset(tab, parents, target.frame).await?;
+    let shift = |quad: &[f64; 8]| -> Vec<f64> {
+        quad.iter()
+            .enumerate()
+            .map(|(index, value)| value + if index % 2 == 0 { dx } else { dy })
+            .collect()
+    };
     Ok(cdp::GetBoxModelResult {
         model: cdp::BoxModel {
-            content: model.content.to_vec(),
-            padding: model.padding.to_vec(),
-            border: model.border.to_vec(),
-            margin: model.margin.to_vec(),
+            content: shift(&model.content),
+            padding: shift(&model.padding),
+            border: shift(&model.border),
+            margin: shift(&model.margin),
             width: model.width,
             height: model.height,
             shape_outside: None,
@@ -550,16 +647,28 @@ async fn box_model(
 // https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-getContentQuads
 async fn content_quads(
     tab: &TabHandle,
+    parents: &HashMap<FrameId, FrameId>,
     target: &NodeTarget,
 ) -> Result<cdp::GetContentQuadsResult, DispatchError> {
     target
         .with_inspector_node(tab, |node| async move {
-            let reply = dom_request(tab, DomRequest::GetContentQuads { node }).await?;
+            let reply = target
+                .dom(tab, DomRequest::GetContentQuads { node })
+                .await?;
             let DomReply::ContentQuads { quads } = reply else {
                 return Err(DispatchError::BadHelperReply("DOM.getContentQuads"));
             };
+            let (dx, dy) = frame_offset(tab, parents, target.frame).await?;
             Ok(cdp::GetContentQuadsResult {
-                quads: quads.iter().map(|quad| quad.to_vec()).collect(),
+                quads: quads
+                    .iter()
+                    .map(|quad| {
+                        quad.iter()
+                            .enumerate()
+                            .map(|(index, value)| value + if index % 2 == 0 { dx } else { dy })
+                            .collect()
+                    })
+                    .collect(),
             })
         })
         .await
@@ -575,7 +684,9 @@ async fn scroll_into_view_if_needed(
             tab,
             || Ok(()),
             |node| async move {
-                let reply = dom_request(tab, DomRequest::ScrollIntoViewIfNeeded { node }).await?;
+                let reply = target
+                    .dom(tab, DomRequest::ScrollIntoViewIfNeeded { node })
+                    .await?;
                 let DomReply::Unit = reply else {
                     return Err(DispatchError::BadHelperReply("DOM.scrollIntoViewIfNeeded"));
                 };
@@ -593,7 +704,7 @@ async fn object_id(tab: &TabHandle, target: &NodeTarget) -> Result<String, Dispa
         .with(
             tab,
             || Err(missing_node()),
-            |node| dom_request(tab, DomRequest::ResolveNode { node, world: None }),
+            |node| target.dom(tab, DomRequest::ResolveNode { node, world: None }),
         )
         .await?;
     let DomReply::Resolved { object } = reply else {
@@ -622,7 +733,7 @@ async fn run_mutation(
     );
     let reply = tab
         .execute_script(browser::ExecuteScriptOptions {
-            target: browser::ExecutionTarget::MAIN,
+            target: browser::ExecutionTarget::Frame(target.frame),
             source: browser::ScriptSource::BrowserStrict(&script),
             timeout: None,
         })

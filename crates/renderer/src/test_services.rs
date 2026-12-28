@@ -513,8 +513,9 @@ impl BrowsingContextHost for NullServices {
         frame: FrameId,
         parent: FrameId,
         sandbox: crate::protocol::SandboxFlags,
+        name: Option<crate::protocol::ContextName>,
     ) {
-        crate::protocol::NoBrowsingContextHost.frame_created(frame, parent, sandbox);
+        crate::protocol::NoBrowsingContextHost.frame_created(frame, parent, sandbox, name);
     }
 
     fn frame_destroyed(&self, frame: FrameId) {

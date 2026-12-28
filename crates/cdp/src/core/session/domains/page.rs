@@ -108,6 +108,9 @@ impl PageSession {
                 immediate::<cdp::ReloadParams>(cdp::ReloadResult {})
             }
             cdp::Command::AddScriptToEvaluateOnNewDocument(params) => {
+                if let Some(name) = params.world_name.clone() {
+                    self.state().install_init_world(name);
+                }
                 immediate::<cdp::AddScriptToEvaluateOnNewDocumentParams>(
                     add_init_script(tab, params).await?,
                 )
@@ -352,13 +355,15 @@ async fn add_init_script(
 fn tree_frame(tab: TabId, frame: &FrameInfo, all: &[FrameInfo]) -> cdp::Frame {
     let id = cdp_frame_id(tab, frame.id);
     let parent = frame.parent.map(|parent| cdp_frame_id(tab, parent));
-    frame_object(
+    let mut described = frame_object(
         &id,
         parent.as_deref(),
         "",
         &frame.url,
         secure_context_type(&frame.url, insecure_ancestor(frame, all)),
-    )
+    );
+    described.name = frame.name.as_ref().map(|name| name.as_str().to_owned());
+    described
 }
 
 async fn main_frame_without_tree(tab: &TabHandle) -> Result<cdp::Frame, DispatchError> {

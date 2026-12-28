@@ -2835,9 +2835,14 @@ impl World {
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-createIsolatedWorld
     pub(crate) fn scoped_handle(&self, handle: String) -> String {
         let scoped = format!("r{}-{}-{handle}", rt::process_id(), self.realm.0);
-        match &self.isolated {
+        let scoped = match &self.isolated {
             Some(isolated) => format!("iw:{}:{scoped}", isolated.name),
             None => scoped,
+        };
+        // A handle names its realm, so a later callFunctionOn reaches a child frame's world rather than the main frame's.
+        match self.frame() {
+            Some(frame) if frame != FrameId::MAIN => format!("{scoped}@f{}", frame.get()),
+            _ => scoped,
         }
     }
 
@@ -3445,6 +3450,12 @@ impl World {
     }
 
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#dom-iframe-contentwindow
+    // https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-getFrameOwner — node ids are per document, so the owner node is answered only by its parent's world.
+    pub(crate) fn container_for_frame(&self, frame: FrameId) -> Option<NodeId> {
+        let shared = self.runtime.shared.lock();
+        (shared.tree.parent(frame) == self.frame()).then(|| shared.tree.container(frame))?
+    }
+
     pub(crate) fn frame_for_container(&self, container: NodeId) -> Option<FrameId> {
         self.runtime
             .shared
