@@ -66,30 +66,7 @@ impl PageSession {
                 reply::<cdp::GetNodeForLocationParams>(node_for_location(tab, &params).await?)
             }
             cdp::Command::GetFrameOwner(params) => {
-                let frame = requested_frame(tab, Some(&params.frame_id.0))?;
-                let parent = self
-                    .state()
-                    .frame_parents
-                    .get(&frame)
-                    .copied()
-                    .ok_or_else(|| {
-                        DispatchError::Failed("Frame with the given id was not found".into())
-                    })?;
-                let owner = tab
-                    .dom(parent, DomRequest::GetFrameOwner { frame })
-                    .await
-                    .map_err(|error| DispatchError::Failed(error.to_string()))?;
-                let DomReply::NodeId { node_id } = owner else {
-                    return Err(DispatchError::BadHelperReply("DOM.getFrameOwner"));
-                };
-                if node_id == 0 {
-                    return Err(missing_node());
-                }
-                let id = protocol_integer(node_id)?;
-                reply::<cdp::GetFrameOwnerParams>(cdp::GetFrameOwnerResult {
-                    backend_node_id: cdp::BackendNodeId(id),
-                    node_id: None,
-                })
+                reply::<cdp::GetFrameOwnerParams>(self.frame_owner(tab, &params).await?)
             }
             cdp::Command::GetBoxModel(params) => {
                 let parents = self.state().frame_parents.clone();
@@ -152,6 +129,39 @@ impl PageSession {
     }
 }
 
+impl PageSession {
+    // https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-getFrameOwner — the iframe element lives in the parent frame's document
+    async fn frame_owner(
+        &self,
+        tab: &TabHandle,
+        params: &cdp::GetFrameOwnerParams,
+    ) -> Result<cdp::GetFrameOwnerResult, DispatchError> {
+        let frame = requested_frame(tab, Some(&params.frame_id.0))?;
+        let parent = self
+            .state()
+            .frame_parents
+            .get(&frame)
+            .copied()
+            .ok_or_else(|| DispatchError::Failed("Frame with the given id was not found".into()))?;
+        let owner = tab
+            .dom(parent, DomRequest::GetFrameOwner { frame })
+            .await
+            .map_err(|error| DispatchError::Failed(error.to_string()))?;
+        let DomReply::NodeId { node_id } = owner else {
+            return Err(DispatchError::BadHelperReply("DOM.getFrameOwner"));
+        };
+        if node_id == 0 {
+            return Err(missing_node());
+        }
+        let id = protocol_integer(node_id)?;
+        Ok(cdp::GetFrameOwnerResult {
+            backend_node_id: cdp::BackendNodeId(id),
+            node_id: None,
+        })
+    }
+}
+
+#[derive(Clone)]
 struct NodeTarget {
     node: Option<u64>,
     backend: Option<u64>,
