@@ -983,6 +983,103 @@ host.__tbDeliverBroadcast = function(name, payload, origin, sourceChannel) {
     host.__tbDispatchTargetTrusted(channel, event);
   }
 };
+// https://streams.spec.whatwg.org/#readable-stream-transfer — a readable stream cannot leave its realm, so a message through the service worker bridge carries the stream's bytes and the other realm gets a new stream of them.
+const __tbBridgeStream = '__tinybrowser_sw_stream__';
+const __tbBridgeMarker = value =>
+  value !== null && typeof value === 'object' && typeof value[__tbBridgeStream] === 'string'
+  && Object.keys(value).length === 1;
+
+const __tbBridgeStreams = (value, found, seen) => {
+  if (value === null || typeof value !== 'object' || seen.has(value)) return;
+  seen.set(value, true);
+  if (__tbIsReadableStream(value)) {
+    __tbArray.push(found, value);
+    return;
+  }
+  if (__tbIsArray(value)) {
+    for (let index = 0; index < value.length; index++) {
+      __tbBridgeStreams(value[index], found, seen);
+    }
+    return;
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return;
+  for (const key of Object.keys(value)) __tbBridgeStreams(value[key], found, seen);
+};
+
+const __tbBridgeCopy = (value, convert, seen) => {
+  if (value === null || typeof value !== 'object') return value;
+  const converted = convert === null ? undefined : convert(value);
+  if (converted !== undefined) return converted;
+  if (seen.has(value)) return seen.get(value);
+  if (__tbIsArray(value)) {
+    const items = [];
+    seen.set(value, items);
+    for (let index = 0; index < value.length; index++) {
+      __tbArray.push(items, __tbBridgeCopy(value[index], convert, seen));
+    }
+    return items;
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return value;
+  const out = {};
+  seen.set(value, out);
+  for (const key of Object.keys(value)) out[key] = __tbBridgeCopy(value[key], convert, seen);
+  return out;
+};
+
+// https://w3c.github.io/ServiceWorker/#clients-postmessage — `send` gets the encoded message, or null when a stream could not be read.
+export const __tbBridgeEncode = (value, send) => {
+  const found = [];
+  __tbBridgeStreams(value, found, new Map());
+  if (found.length === 0) {
+    send(__tbEncode(value, [], null).payload);
+    return;
+  }
+  const reads = [];
+  for (let index = 0; index < found.length; index++) {
+    __tbArray.push(reads, new globalThis.Response(found[index]).arrayBuffer());
+  }
+  Promise.all(reads).then(
+    (buffers) => {
+      const markers = new Map();
+      for (let index = 0; index < found.length; index++) {
+        markers.set(found[index], {
+          [__tbBridgeStream]: __tbBase64Encode(new __tbUint8Array(buffers[index])),
+        });
+      }
+      const replaced = __tbBridgeCopy(
+        value,
+        item => (markers.has(item) ? markers.get(item) : undefined),
+        new Map(),
+      );
+      send(__tbEncode(replaced, [], null).payload);
+    },
+    () => send(null),
+  );
+};
+
+export const __tbBridgeRevive = (value, seen = new Map()) => {
+  if (value === null || typeof value !== 'object') return value;
+  if (__tbBridgeMarker(value)) {
+    return new globalThis.Response(__tbBase64Decode(value[__tbBridgeStream])).body;
+  }
+  if (seen.has(value)) return seen.get(value);
+  if (__tbIsArray(value)) {
+    const items = [];
+    seen.set(value, items);
+    for (let index = 0; index < value.length; index++) {
+      __tbArray.push(items, __tbBridgeRevive(value[index], seen));
+    }
+    return items;
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return value;
+  for (const key of Object.keys(value)) value[key] = __tbBridgeRevive(value[key], seen);
+  seen.set(value, value);
+  return value;
+};
+
 host.__tbDeliverPortMessage = function(endpoint, payload, portIds) {
   const port = __tbPortLookup(endpoint);
   if (port === null) return true;
@@ -992,7 +1089,7 @@ host.__tbDeliverPortMessage = function(endpoint, payload, portIds) {
   const materialized = __tbMaterializePorts(portIds);
   let value;
   try {
-    value = __tbDecode(payload, materialized.ports, false);
+    value = __tbBridgeRevive(__tbDecode(payload, materialized.ports, false));
   } catch (error) {
     __tbDiscardPorts(portIds);
     return false;

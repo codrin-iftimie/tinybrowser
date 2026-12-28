@@ -5,6 +5,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use dial::body::{BodyEvent, BodyMode, BodyReader};
 use dial::{BodyStream, DialDelivery, DialHead, Dialer, StreamInput};
 use net::{Agent, AgentOptions, Method, Request, Transport};
@@ -1812,6 +1814,10 @@ impl TabNetworkHandle {
         initiator_space: net::AddressSpace,
         owner: RendererAssignmentId,
         top_frame: Option<&Url>,
+        service_worker: Option<(
+            Arc<crate::service_worker::ServiceWorkerBroker>,
+            crate::service_worker::ClientRef,
+        )>,
     ) -> Result<DialOutcome, DialFailure> {
         let source = DialSource {
             initiator: dial::Initiator {
@@ -1820,6 +1826,7 @@ impl TabNetworkHandle {
             },
             owner,
             top_frame,
+            service_worker,
         };
         self.fetch(request, source, ResponseBodies::Deliver).await
     }
@@ -1894,6 +1901,7 @@ impl TabNetworkHandle {
             initiator: dial_initiator,
             owner,
             top_frame,
+            service_worker,
         } = source;
         let initiator = dial_initiator.origin;
         let started = Instant::now();
@@ -1956,6 +1964,12 @@ impl TabNetworkHandle {
                     .then(|| u64::try_from(effective.body.len()).unwrap_or(u64::MAX));
                 self.broker
                     .record_request_body(meta.request_id, meta.tab, &effective);
+            }
+            if let Some(answered) = self
+                .service_worker_answer(service_worker, &effective, request_meta.as_ref())
+                .await
+            {
+                return Ok(answered);
             }
             self.exchange(DialExchange {
                 request: &effective,
@@ -2193,7 +2207,7 @@ impl TabNetworkHandle {
                 let probe = self.outbound_probe(request, initiator);
                 DialIntercept::Synthetic(Box::new(self.synthetic_dial_outcome(
                     probe.as_ref(),
-                    meta,
+                    Some(meta),
                     SyntheticResponse {
                         url: request.url.clone(),
                         status,
@@ -2298,7 +2312,7 @@ impl TabNetworkHandle {
                 let probe = self.outbound_probe(source.request, source.initiator);
                 Ok(DialStep::delivered(self.synthetic_dial_outcome(
                     probe.as_ref(),
-                    meta,
+                    Some(meta),
                     SyntheticResponse {
                         url: outcome.final_url,
                         status,
@@ -2357,7 +2371,7 @@ impl TabNetworkHandle {
                 let probe = self.outbound_probe(source.request, source.initiator);
                 Ok(DialStep::delivered(self.synthetic_dial_outcome(
                     probe.as_ref(),
-                    meta,
+                    Some(meta),
                     SyntheticResponse {
                         url: outcome.final_url,
                         status,
@@ -2393,10 +2407,48 @@ impl TabNetworkHandle {
         self.broker.response_completed(meta, resp, body_len);
     }
 
+    // https://w3c.github.io/ServiceWorker/#handle-fetch — a controlled client's subresource request is answered by its worker; a navigation, and a worker's own dial, stay on the network.
+    async fn service_worker_answer(
+        &self,
+        service_worker: Option<(
+            Arc<crate::service_worker::ServiceWorkerBroker>,
+            crate::service_worker::ClientRef,
+        )>,
+        request: &DialRequest,
+        meta: Option<&RequestMeta>,
+    ) -> Option<DialOutcome> {
+        let (broker, client) = service_worker?;
+        if matches!(request.policy, renderer::RequestPolicy::FrameLoad) {
+            return None;
+        }
+        let service_workers::FetchOutcome::Responded {
+            status,
+            status_text,
+            headers,
+            body,
+        } = broker.fetch(client, service_worker_request(request)).await
+        else {
+            return None;
+        };
+        // shortcut: a response a worker answered stores no cookie, because the request it would store them from is not kept here; upgrade when a mocked response sets one.
+        Some(self.synthetic_dial_outcome(
+            None,
+            meta,
+            SyntheticResponse {
+                url: request.url.clone(),
+                status,
+                reason_phrase: status_text,
+                headers,
+                body,
+                emit_started: true,
+            },
+        ))
+    }
+
     fn synthetic_dial_outcome(
         &self,
         request: Option<&net::Request>,
-        meta: &RequestMeta,
+        meta: Option<&RequestMeta>,
         resp: SyntheticResponse,
     ) -> DialOutcome {
         let cookies_stored = request.is_some_and(|request| {
@@ -2404,22 +2456,24 @@ impl TabNetworkHandle {
         });
         let content_type = net::combined_header_in(&resp.headers, "content-type");
         let mime = mime_from_headers(&resp.headers);
-        let resp_meta = ResponseMeta {
-            url: resp.url.clone(),
-            status: resp.status,
-            status_text: resp.reason_phrase.clone(),
-            headers: resp.headers.clone(),
-            mime_type: mime,
-            from_cache: false,
-        };
-        if resp.emit_started {
+        if let Some(meta) = meta {
+            let resp_meta = ResponseMeta {
+                url: resp.url.clone(),
+                status: resp.status,
+                status_text: resp.reason_phrase.clone(),
+                headers: resp.headers.clone(),
+                mime_type: mime,
+                from_cache: false,
+            };
+            if resp.emit_started {
+                self.broker
+                    .emit_response_started_unblocked(meta, &resp_meta);
+            }
             self.broker
-                .emit_response_started_unblocked(meta, &resp_meta);
+                .record_body(meta.request_id, meta.tab, &resp.body);
+            self.broker
+                .response_completed(meta, &resp_meta, resp.body.len());
         }
-        self.broker
-            .record_body(meta.request_id, meta.tab, &resp.body);
-        self.broker
-            .response_completed(meta, &resp_meta, resp.body.len());
         DialOutcome {
             status: resp.status,
             status_text: resp.reason_phrase,
@@ -3083,11 +3137,16 @@ struct DialExchange<'a> {
     bodies: ResponseBodies<'a>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct DialSource<'a> {
     pub(crate) initiator: dial::Initiator<'a>,
     pub(crate) owner: RendererAssignmentId,
     pub(crate) top_frame: Option<&'a Url>,
+    // https://w3c.github.io/ServiceWorker/#handle-fetch — the worker of a controlled client answers its requests; a worker's own dial names no client and stays on the network.
+    pub(crate) service_worker: Option<(
+        Arc<crate::service_worker::ServiceWorkerBroker>,
+        crate::service_worker::ClientRef,
+    )>,
 }
 
 // https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest#rule-evaluation — run the operations against a sentinel per touched header so `set`, `append` and `remove` keep their cross-extension precedence, then hand the net layer a plan it applies to the wire headers
@@ -3324,6 +3383,49 @@ struct SyntheticResponse {
     headers: Vec<(String, String)>,
     body: Vec<u8>,
     emit_started: bool,
+}
+
+// https://w3c.github.io/ServiceWorker/#fetchevent-interface — the request as the worker's fetch event exposes it.
+fn service_worker_request(request: &DialRequest) -> service_workers::FetchRequest {
+    let (mode, credentials, redirect) = match &request.policy {
+        renderer::RequestPolicy::Fetch(cors) | renderer::RequestPolicy::Ping(cors) => (
+            cors.mode.as_keyword().to_owned(),
+            cors.credentials.as_keyword().to_owned(),
+            cors.redirect.as_keyword().to_owned(),
+        ),
+        _ => (
+            net::CorsMode::NoCors.as_keyword().to_owned(),
+            net::cors::CredentialsMode::SameOrigin
+                .as_keyword()
+                .to_owned(),
+            net::cors::RedirectMode::Follow.as_keyword().to_owned(),
+        ),
+    };
+    service_workers::FetchRequest {
+        url: request.url.to_string(),
+        method: request.method.as_str().to_owned(),
+        headers: request.headers.clone(),
+        body: BASE64_STANDARD.encode(&request.body),
+        mode,
+        cache: request.cache.as_keyword().to_owned(),
+        credentials,
+        redirect,
+        destination: match request.destination {
+            net::Destination::Document { .. } => "document",
+            net::Destination::Iframe => "iframe",
+            net::Destination::Subresource => "",
+        }
+        .to_owned(),
+        integrity: request.integrity.clone().unwrap_or_default(),
+        referrer: match &request.referrer {
+            net::ReferrerRequest::NoReferrer => String::new(),
+            net::ReferrerRequest::Client { url } | net::ReferrerRequest::Url(url) => {
+                url.to_string()
+            }
+        },
+        referrer_policy: request.referrer_policy.as_keyword().to_owned(),
+        keepalive: request.keepalive,
+    }
 }
 
 #[must_use]

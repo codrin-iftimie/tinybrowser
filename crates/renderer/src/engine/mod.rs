@@ -2434,7 +2434,8 @@ impl Engine {
             ),
             ServiceWorkerEvent::Install { worker, .. }
             | ServiceWorkerEvent::Activate { worker, .. }
-            | ServiceWorkerEvent::Message { worker, .. } => {
+            | ServiceWorkerEvent::Message { worker, .. }
+            | ServiceWorkerEvent::Fetch { worker, .. } => {
                 if let Some(local) = self.service_workers.get(&worker) {
                     self.runtime.worker_dir.send(
                         *local,

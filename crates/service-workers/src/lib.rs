@@ -1093,6 +1093,39 @@ pub struct RegisteredClient {
     pub scope: Option<String>,
 }
 
+// https://w3c.github.io/ServiceWorker/#fetchevent-interface — the request a controlled client made, as the worker's fetch event sees it. `body` is base64 because the event reaches the worker realm as JSON.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FetchRequest {
+    pub url: String,
+    pub method: String,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+    // https://fetch.spec.whatwg.org/#concept-request-mode
+    pub mode: String,
+    pub cache: String,
+    pub credentials: String,
+    pub redirect: String,
+    // https://fetch.spec.whatwg.org/#concept-request-destination
+    pub destination: String,
+    pub integrity: String,
+    pub referrer: String,
+    pub referrer_policy: String,
+    pub keepalive: bool,
+}
+
+// https://w3c.github.io/ServiceWorker/#fetchevent-interface — what the worker answered a fetch event with.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FetchOutcome {
+    Responded {
+        status: u16,
+        status_text: String,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    },
+    // https://w3c.github.io/ServiceWorker/#handle-fetch — no respondWith, a rejected promise or a Response.error() leaves the request to the network.
+    Failed,
+}
+
 // https://w3c.github.io/ServiceWorker/#extendableevent-interface — the browser sends every renderer and worker event through this one type.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ServiceWorkerEvent {
@@ -1121,6 +1154,14 @@ pub enum ServiceWorkerEvent {
         client: ServiceWorkerClient,
         // https://html.spec.whatwg.org/multipage/web-messaging.html#messageport — transferred ports ride the message as browser-owned tokens naming the sender's client.
         ports: Vec<String>,
+    },
+    // https://w3c.github.io/ServiceWorker/#handle-fetch — `event` names the request the worker's answer belongs to, and the client is the one that made it.
+    Fetch {
+        worker: u64,
+        event: u64,
+        request: Box<FetchRequest>,
+        client: ServiceWorkerClient,
+        resulting_client: Option<ServiceWorkerClient>,
     },
     // https://w3c.github.io/ServiceWorker/#terminate-service-worker-algorithm
     Terminate {

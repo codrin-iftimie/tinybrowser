@@ -1,6 +1,10 @@
 import {
-  Array, Boolean, JSON, Map, Object, Promise, Reflect, String, Symbol, TypeError,
+  Array, ArrayBuffer, Boolean, JSON, Map, Object, Promise, Reflect, String, Symbol, TypeError,
+  Uint8Array,
 } from '../primordials.js';
+import { __tbBase64Decode } from './encoding.js';
+import { __tbBridgeEncode } from './messaging.js';
+import { __tbIsReadableStream } from './stream_data.js';
 
 // https://w3c.github.io/ServiceWorker/
 
@@ -163,6 +167,50 @@ import {
       value: ActivateEvent, writable: true, configurable: true,
     });
 
+    // https://w3c.github.io/ServiceWorker/#fetchevent-interface
+    class FetchEvent extends ExtendableEvent {
+      constructor(type, init) {
+        super(type, init);
+        this.__request = init === undefined ? null : init.request;
+        this.__clientId = init === undefined || init.clientId === undefined ? '' : init.clientId;
+        this.__resultingClientId =
+          init === undefined || init.resultingClientId === undefined ? '' : init.resultingClientId;
+        this.__responded = false;
+        this.__response = null;
+      }
+      get request() {
+        return this.__request;
+      }
+      get clientId() {
+        return this.__clientId;
+      }
+      get resultingClientId() {
+        return this.__resultingClientId;
+      }
+      get replacesClientId() {
+        return '';
+      }
+      get handled() {
+        return this.__response === null ? Promise.resolve() : this.__response;
+      }
+      respondWith(promise) {
+        if (this.__responded) {
+          throw new DOMException('respondWith() was already called', 'InvalidStateError');
+        }
+        if (this.__reported) {
+          throw new DOMException('The event is no longer active', 'InvalidStateError');
+        }
+        this.__responded = true;
+        this.__response = Promise.resolve(promise);
+      }
+    }
+    Object.defineProperty(FetchEvent.prototype, Symbol.toStringTag, {
+      value: 'FetchEvent', writable: false, enumerable: false, configurable: true,
+    });
+    Object.defineProperty(globalThis, 'FetchEvent', {
+      value: FetchEvent, writable: true, configurable: true,
+    });
+
     // https://w3c.github.io/ServiceWorker/#extendablemessageevent-interface
     class ExtendableMessageEvent extends ExtendableEvent {
       constructor(type, init) {
@@ -202,6 +250,15 @@ import {
         const ports = [];
         for (const item of transfer) {
           const data = swPortData.get(item);
+          // https://html.spec.whatwg.org/multipage/structured-data.html#structuredserializewithtransfer — a buffer or a stream travels inside the message itself, which the bridge copies or buffers.
+          if (
+            data === undefined &&
+            (item instanceof ArrayBuffer ||
+              ArrayBuffer.isView(item) ||
+              __tbIsReadableStream(item))
+          ) {
+            continue;
+          }
           if (data === undefined) {
             throw new DOMException('Value could not be transferred', 'DataCloneError');
           }
@@ -220,11 +277,13 @@ import {
             ports.push(token);
           }
         }
-        host.__tbServiceWorkerPostClientMessage(
-          this.id,
-          message === undefined ? '' : JSON.stringify(message),
-          ports,
-        );
+        const clientId = this.id;
+        __tbBridgeEncode(message, (payload) => {
+          if (payload === null) {
+            throw new DOMException('The object could not be cloned.', 'DataCloneError');
+          }
+          host.__tbServiceWorkerPostClientMessage(clientId, payload, ports);
+        });
       }
     }
     const clientOf = (data) => {
@@ -411,6 +470,92 @@ import {
       Promise.resolve().then(() => event.__maybeFinish());
     };
 
+    // https://w3c.github.io/ServiceWorker/#handle-fetch — anything but an answered response leaves the request to the network.
+    const fetchUnanswered = (eventId, error) => {
+      host.__tbServiceWorkerFetchResult(eventId, false, 0, String(error || ''), '[]', null);
+    };
+    const fetchEvent = (payload) => {
+      const eventId = payload.event;
+      const source = payload.request;
+      let request;
+      try {
+        const init = {
+          method: source.method,
+          headers: source.headers,
+          mode: source.mode === 'navigate' ? 'same-origin' : (source.mode || 'cors'),
+          credentials: source.credentials || 'same-origin',
+          redirect: source.redirect || 'follow',
+          cache: source.cache === 'only-if-cached' ? 'default' : (source.cache || 'default'),
+          integrity: source.integrity || '',
+          keepalive: source.keepalive === true,
+          referrerPolicy: source.referrer_policy || '',
+        };
+        const bytes = source.body === '' ? null : __tbBase64Decode(source.body);
+        if (bytes !== null && source.method !== 'GET' && source.method !== 'HEAD') {
+          init.body = bytes;
+        }
+        request = new globalThis.Request(source.url, init);
+      } catch (error) {
+        fetchUnanswered(eventId, 'request: ' + error);
+        return;
+      }
+      const event = new FetchEvent('fetch', {
+        request,
+        clientId: payload.client === null || payload.client === undefined ? '' : payload.client.id,
+        resultingClientId:
+          payload.resulting_client === null || payload.resulting_client === undefined
+            ? ''
+            : payload.resulting_client.id,
+      });
+      try {
+        target.dispatchEvent(event);
+      } catch (error) {
+      }
+      if (!event.__responded) {
+        fetchUnanswered(eventId);
+        return;
+      }
+      event.__response.then(
+        (response) => {
+          try {
+            if (
+              response === null ||
+              response === undefined ||
+              typeof response.status !== 'number' ||
+              response.status === 0
+            ) {
+              fetchUnanswered(eventId, 'no response');
+              return;
+            }
+            const headers = [];
+            const entries = response.headers.entries();
+            for (let next = entries.next(); next.done !== true; next = entries.next()) {
+              headers.push([next.value[0], next.value[1]]);
+            }
+            const status = response.status;
+            const statusText = response.statusText || '';
+            response.arrayBuffer().then(
+              (buffer) => {
+                host.__tbServiceWorkerFetchResult(
+                  eventId,
+                  true,
+                  status,
+                  statusText,
+                  JSON.stringify(headers),
+                  new Uint8Array(buffer),
+                );
+              },
+              () => fetchUnanswered(eventId, 'response body'),
+            );
+          } catch (error) {
+            fetchUnanswered(eventId, 'response: ' + error);
+          }
+        },
+        (error) =>
+          fetchUnanswered(eventId, 'rejected: ' + (error && error.stack ? error.stack : error)),
+      );
+    };
+
     host.__tbServiceWorkerEvent = function(json) {
       const notice = JSON.parse(json);
       const kind = Object.keys(notice)[0];
@@ -444,6 +589,10 @@ import {
           skipWaitingResolvers.shift()();
         }
         finish(event, 'activate');
+        return;
+      }
+      if (kind === 'Fetch') {
+        fetchEvent(payload);
         return;
       }
       if (kind === 'Message') {

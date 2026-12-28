@@ -764,6 +764,11 @@ struct DialTask {
     registry: Arc<AssignmentRegistry>,
     tabs: TabRegistry,
     tab_id: Option<TabId>,
+    // https://w3c.github.io/ServiceWorker/#handle-fetch — a document's request names the client whose worker answers it; a worker's own dial names none.
+    service_worker: Option<(
+        Arc<crate::service_worker::ServiceWorkerBroker>,
+        crate::service_worker::ClientRef,
+    )>,
 }
 
 impl DialTask {
@@ -789,6 +794,7 @@ impl DialTask {
                 self.initiator_space,
                 self.assignment,
                 top_frame.as_ref(),
+                self.service_worker.clone(),
             )) => result,
             _ = self.kill.changed() => Err(renderer::DialFailure::Cancelled),
             _ = self.cancel.changed() => Err(renderer::DialFailure::Cancelled),
@@ -1329,6 +1335,17 @@ fn route_dial_call(
         },
     );
     let dials = context.dials.clone();
+    let service_worker = request.frame.map(|frame| {
+        (
+            Arc::clone(&assignment.partition.service_workers),
+            crate::service_worker::ClientRef {
+                renderer: context.renderer,
+                assignment: assignment_id,
+                target: renderer::ExecutionTarget::Frame(frame),
+                space: initiator_space,
+            },
+        )
+    });
     let task = DialTask {
         network: worker_network,
         request,
@@ -1340,6 +1357,7 @@ fn route_dial_call(
         registry: context.registry.clone(),
         tabs: context.tabs.clone(),
         tab_id: assignment.tab(),
+        service_worker,
     };
     let browser = context.browser.clone();
     let site = assignment.site.clone();
@@ -3928,20 +3946,16 @@ fn route_service_worker_worker_call(
             frame_type,
             focused,
             visibility_state,
-        }) => {
-            let Some(door) = ServiceWorkerDoor::open_client(
+        }) => Ok(ServicePayload::reply::<worker::ClientCreated>(
+            &ServiceWorkerDoor::open_client(
                 context,
                 assignment,
                 broker,
                 ExecutionTarget::Frame(frame),
                 &client_url,
-            ) else {
-                return Ok(ServicePayload::reply::<worker::ClientCreated>(&None));
-            };
-            Ok(ServicePayload::reply::<worker::ClientCreated>(&Some(
-                door.client_created(&frame_type, focused, &visibility_state),
-            )))
-        }
+            )
+            .map(|door| door.client_created(&frame_type, focused, &visibility_state)),
+        )),
         ServiceWorkerCall::Clients(worker::Clients {
             worker,
             include_uncontrolled,
@@ -3958,16 +3972,10 @@ fn route_service_worker_worker_call(
             client,
             client_url,
             client_type,
-        }) => {
-            let Some(door) =
-                ServiceWorkerDoor::open_client(context, assignment, broker, client, &client_url)
-            else {
-                return Ok(ServicePayload::reply::<worker::WorkerClientCreated>(&None));
-            };
-            Ok(ServicePayload::reply::<worker::WorkerClientCreated>(&Some(
-                door.worker_client_created(&client_type),
-            )))
-        }
+        }) => Ok(ServicePayload::reply::<worker::WorkerClientCreated>(
+            &ServiceWorkerDoor::open_client(context, assignment, broker, client, &client_url)
+                .map(|door| door.worker_client_created(&client_type)),
+        )),
         ServiceWorkerCall::Claim(worker::Claim { worker }) => {
             broker.claim(worker, context.renderer);
             Ok(ServicePayload::reply::<worker::Claim>(&()))
@@ -3996,6 +4004,14 @@ fn route_service_worker_worker_call(
         ServiceWorkerCall::ActivateFinished(worker::ActivateFinished { worker }) => {
             broker.activate_finished(worker, context.renderer);
             Ok(ServicePayload::reply::<worker::ActivateFinished>(&()))
+        }
+        ServiceWorkerCall::FetchResult(worker::FetchResult {
+            worker,
+            event,
+            outcome,
+        }) => {
+            broker.fetch_result(worker, event, outcome, context.renderer);
+            Ok(ServicePayload::reply::<worker::FetchResult>(&()))
         }
         ServiceWorkerCall::WorkerStopped(worker::WorkerStopped { worker }) => {
             broker.worker_stopped(worker, context.renderer);

@@ -321,6 +321,50 @@ fn install_worker_info(host: &rquickjs::Object<'_>, world: &Rc<RefCell<World>>) 
     Ok(())
 }
 
+// https://w3c.github.io/ServiceWorker/#handle-fetch — the worker answers a fetch event with its response, or with nothing when it did not respond.
+fn install_worker_fetch(host: &rquickjs::Object<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
+    let fetch_world = Rc::downgrade(world);
+    host.set(
+        "__tbServiceWorkerFetchResult",
+        rquickjs::prelude::Func::from(
+            move |event: u64,
+                  responded: bool,
+                  status: u32,
+                  status_text: String,
+                  headers: String,
+                  body: Option<rquickjs::TypedArray<'_, u8>>| {
+                let Some(fetch_world) = fetch_world.upgrade() else {
+                    return;
+                };
+                let world = fetch_world.borrow();
+                let Some((worker, _)) = world.service_worker() else {
+                    return;
+                };
+                let services = Arc::clone(&world.runtime.services);
+                drop(world);
+                let outcome = if responded {
+                    service_workers::FetchOutcome::Responded {
+                        status: u16::try_from(status).unwrap_or(500),
+                        status_text,
+                        headers: serde_json::from_str(&headers).unwrap_or_default(),
+                        body: body.map_or_else(Vec::new, |chunk| {
+                            crate::js::bindings::buffer_source_copy(&chunk)
+                        }),
+                    }
+                } else {
+                    logging::trace!(
+                        target: "browser::service_worker",
+                        "fetch event {event} unanswered: {status_text}"
+                    );
+                    service_workers::FetchOutcome::Failed
+                };
+                services.service_worker_fetch_result(worker, event, outcome);
+            },
+        ),
+    )?;
+    Ok(())
+}
+
 // https://w3c.github.io/ServiceWorker/#serviceworkerglobalscope-interface
 pub(crate) fn install_worker(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
     let host = crate::js::bridge::object(ctx)?;
@@ -378,6 +422,8 @@ pub(crate) fn install_worker(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Resul
             services.service_worker_install_finished(worker, success);
         }),
     )?;
+
+    install_worker_fetch(&host, world)?;
 
     // https://w3c.github.io/ServiceWorker/#activation-algorithm
     let activate_world = Rc::downgrade(world);

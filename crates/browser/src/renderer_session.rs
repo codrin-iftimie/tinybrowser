@@ -889,6 +889,19 @@ impl ServiceWorkerHost for HostServices {
         self.send(worker::ActivateFinished { worker });
     }
 
+    fn service_worker_fetch_result(
+        &self,
+        worker: u64,
+        event: u64,
+        outcome: service_workers::FetchOutcome,
+    ) {
+        self.send(worker::FetchResult {
+            worker,
+            event,
+            outcome,
+        });
+    }
+
     fn service_worker_worker_stopped(&self, worker: u64) {
         self.send(worker::WorkerStopped { worker });
     }

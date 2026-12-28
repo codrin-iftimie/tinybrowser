@@ -111,6 +111,14 @@ pub struct ActivateFinished {
     pub worker: u64,
 }
 
+// https://w3c.github.io/ServiceWorker/#handle-fetch — the worker's answer to a fetch event, naming the request it belongs to.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FetchResult {
+    pub worker: u64,
+    pub event: u64,
+    pub outcome: service_workers::FetchOutcome,
+}
+
 // https://w3c.github.io/ServiceWorker/#terminate-service-worker-algorithm
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WorkerStopped {

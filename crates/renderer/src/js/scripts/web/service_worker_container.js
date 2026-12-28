@@ -6,7 +6,9 @@ import {
 import {
   __tbDOMException, __tbEventConstructor, __tbEventTargetConstructor,
 } from './constructors.js';
-import { __tbMessageChannelConstructor, __tbMessageEventConstructor } from './messaging.js';
+import {
+  __tbBridgeEncode, __tbBridgeRevive, __tbMessageChannelConstructor, __tbMessageEventConstructor,
+} from './messaging.js';
 import { Navigator } from './navigator.js';
 import { __tbURLConstructor } from './url.js';
 
@@ -490,19 +492,17 @@ import { __tbURLConstructor } from './url.js';
         const channel = new __tbMessageChannelConstructor();
         portTokens.set(token, { port: channel.port2, relay: true });
         channel.port2.onmessage = (ev) => {
-          const serialized =
-            typeof host.__tbEncodeMessage === 'function'
-              ? host.__tbEncodeMessage(ev.data).payload
-              : ev.data === undefined
-                ? ''
-                : JSON.stringify(ev.data);
-          host.__tbServiceWorkerPortPost(token, serialized);
+          __tbBridgeEncode(ev.data, (serialized) => {
+            if (serialized !== null) host.__tbServiceWorkerPortPost(token, serialized);
+          });
         };
         channel.port2.start();
         return channel.port1;
       });
       container.dispatchEvent(new __tbMessageEventConstructor('message', {
-        data: payload.data === '' ? undefined : JSON.parse(payload.data),
+        data: payload.data === ''
+          ? undefined
+          : __tbBridgeRevive(host.__tbDecodeMessage(payload.data, [])),
         source: null,
         ports: Object.freeze(receivedPorts),
       }));

@@ -2488,6 +2488,14 @@ pub trait ServiceWorkerHost: Send + Sync + 'static {
     // https://w3c.github.io/ServiceWorker/#activation-algorithm — step 11
     fn service_worker_activate_finished(&self, worker: u64);
 
+    // https://w3c.github.io/ServiceWorker/#handle-fetch
+    fn service_worker_fetch_result(
+        &self,
+        worker: u64,
+        event: u64,
+        outcome: service_workers::FetchOutcome,
+    );
+
     // https://w3c.github.io/ServiceWorker/#terminate-service-worker-algorithm
     fn service_worker_worker_stopped(&self, worker: u64);
 

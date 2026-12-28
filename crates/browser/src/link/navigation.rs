@@ -105,6 +105,8 @@ impl NavigationTask {
             },
             owner: *assignment,
             top_frame: top_frame.as_ref(),
+            // https://w3c.github.io/ServiceWorker/#handle-fetch — a navigation is not dispatched to the worker yet, so it stays on the network.
+            service_worker: None,
         };
         // https://fetch.spec.whatwg.org/#fetch-controller-abort — poll the dial first so a request aborted as it starts still begins and reports its abort
         tokio::select! {

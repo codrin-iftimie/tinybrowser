@@ -12,9 +12,9 @@ use std::time::Duration;
 use ::extensions::{ExtensionApiEvent, ExtensionId};
 use renderer::{ExecutionTarget, RemoteValue, ScriptSource, TabError};
 use service_workers::{
-    ClientId, ClientInfo, JobError, JobId, RegisterError, RegisterInput, RegisterOutcome,
-    RegisteredClient, RegistrationSnapshot, Registry, ScriptFetch, ServiceWorkerClient,
-    ServiceWorkerEvent, StorageKey, UpdateViaCache, WorkerType,
+    ClientId, ClientInfo, FetchOutcome, FetchRequest, JobError, JobId, RegisterError,
+    RegisterInput, RegisterOutcome, RegisteredClient, RegistrationSnapshot, Registry, ScriptFetch,
+    ServiceWorkerClient, ServiceWorkerEvent, StorageKey, UpdateViaCache, WorkerType,
 };
 use url::Url;
 
@@ -253,6 +253,9 @@ struct State {
     // https://w3c.github.io/webdriver-bidi/#command-script-evaluate — a pending worker wait ends when the worker stops
     js_waiters: HashMap<u64, Vec<(u64, oneshot::Sender<()>)>>,
     job_storage: HashMap<u64, StorageKey>,
+    // https://w3c.github.io/ServiceWorker/#handle-fetch — a controlled client's request waits for its worker's answer.
+    fetch_waiters: HashMap<u64, (u64, oneshot::Sender<FetchOutcome>)>,
+    next_fetch: u64,
     activation: HashMap<(StorageKey, String), Vec<oneshot::Sender<SnapshotResult>>>,
     next_client: u64,
     // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/service_worker/service_worker_context_wrapper.cc — a shut-down partition never starts another worker, even from a start or a registration that was already in flight.
@@ -913,6 +916,17 @@ impl State {
         if let Some(waiters) = self.js_waiters.remove(&worker) {
             for (_, waiter) in waiters {
                 let _ = waiter.send(());
+            }
+        }
+        let stranded: Vec<u64> = self
+            .fetch_waiters
+            .iter()
+            .filter(|(_, (owner, _))| *owner == worker)
+            .map(|(event, _)| *event)
+            .collect();
+        for event in stranded {
+            if let Some((_, waiter)) = self.fetch_waiters.remove(&event) {
+                let _ = waiter.send(FetchOutcome::Failed);
             }
         }
         self.registry.worker_stopped(worker);
@@ -2065,6 +2079,77 @@ impl ServiceWorkerBroker {
             posted = true;
         });
         posted
+    }
+
+    // https://w3c.github.io/ServiceWorker/#handle-fetch — a controlled client's request goes to its controller as a fetch event; anything but an answered response leaves the request to the network.
+    pub(crate) async fn fetch(
+        self: &Arc<Self>,
+        client: ClientRef,
+        request: FetchRequest,
+    ) -> FetchOutcome {
+        let (sender, receiver) = oneshot::channel();
+        let mut waiting = false;
+        self.enter(|state| {
+            let Some(id) = state.client_refs.get(&State::client_key(&client)).cloned() else {
+                return;
+            };
+            let controller = state.clients.get(&id).and_then(|entry| entry.controller);
+            let Some(worker) = controller else {
+                return;
+            };
+            state.next_fetch = state.next_fetch.saturating_add(1);
+            let event = state.next_fetch;
+            state.fetch_waiters.insert(event, (worker, sender));
+            let object = state.client_object(&id);
+            state.deliver_worker(
+                worker,
+                ServiceWorkerEvent::Fetch {
+                    worker,
+                    event,
+                    request: Box::new(request),
+                    resulting_client: Some(object.clone()),
+                    client: object,
+                },
+            );
+            if state.hosts.contains_key(&worker) {
+                Self::touch(self, state, worker);
+            } else if let Some(key) = state.worker_storage_key(worker).cloned() {
+                // https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm — a stopped worker starts again for the event, and the held event reaches it once its script loads
+                state.start_active_worker(&key, worker);
+            }
+            waiting = true;
+        });
+        if !waiting {
+            return FetchOutcome::Failed;
+        }
+        receiver.await.unwrap_or(FetchOutcome::Failed)
+    }
+
+    // https://w3c.github.io/ServiceWorker/#handle-fetch
+    pub(crate) fn fetch_result(
+        self: &Arc<Self>,
+        worker: u64,
+        event: u64,
+        outcome: FetchOutcome,
+        caller: RendererId,
+    ) {
+        self.enter(|state| {
+            if state
+                .hosts
+                .get(&worker)
+                .is_none_or(|host| host.assignment.renderer() != caller)
+            {
+                return;
+            }
+            if let Some((owner, sender)) = state.fetch_waiters.remove(&event) {
+                if owner == worker {
+                    let _ = sender.send(outcome);
+                } else {
+                    state.fetch_waiters.insert(event, (owner, sender));
+                }
+            }
+            Self::touch(self, state, worker);
+        });
     }
 
     // https://w3c.github.io/ServiceWorker/#service-worker-global-scope-skipwaiting
